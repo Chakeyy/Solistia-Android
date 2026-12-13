@@ -399,7 +399,8 @@ GpuImage* image_of(uint64_t guest) {
                                      t->width == 800 && t->height == 800;
     if (low_shadows &&
         (fe3h_shadow_rt || octopath2_shadow_rt ||
-         (aspect == 1 && t->width == t->height && t->width >= 1024 && (t->target == 1 || t->target == 4)))) {
+         (!(is_octopath2_game && is_high_gfx) && aspect == 1 && t->width == t->height && t->width >= 1024 &&
+          (t->target == 1 || t->target == 4)))) {
         img->shadow = true;
         img->width = std::max(1u, t->width / 2);
         img->height = std::max(1u, t->height / 2);

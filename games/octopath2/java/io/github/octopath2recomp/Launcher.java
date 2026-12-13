@@ -966,13 +966,39 @@ public class Launcher extends Activity {
                 new String[] {"LISTO", "TODO", "NO"},
                 new String[] {"SMART", "ALL", "OFF"},
                 0, false, false));
-        options.add(new Option(TAB_PERFORMANCE, 0, "NX_SHOW_FPS",
-                "Contador de FPS", "FPS Counter",
-                "Muestra los fotogramas por segundo en la esquina al jugar",
-                "Shows live frame rate in the corner while playing",
-                new String[] {"0", "1"},
-                new String[] {"NO", "SÍ"},
-                new String[] {"OFF", "ON"},
+        options.add(new Option(TAB_PERFORMANCE, 0, "NX_FPS_MODE",
+                "Superposición de rendimiento", "Performance Overlay",
+                "Muestra FPS, temperatura, consumo y más al jugar",
+                "Shows live FPS, battery temp, power draw, and stats while playing",
+                new String[] {"off", "simple", "compact", "full"},
+                new String[] {"NO", "SIMPLE", "COMP.", "TODO"},
+                new String[] {"OFF", "SIMPLE", "COMPACT", "FULL"},
+                0, false, false));
+        options.add(new Option(TAB_PERFORMANCE, 0, "NX_FPS_POS",
+                "Posición de superposición", "Overlay Position",
+                "Dónde aparece la barra de rendimiento en pantalla",
+                "Where the performance overlay sits on screen",
+                new String[] {"tl", "tc", "tr", "bl", "bc", "br"},
+                new String[] {"Arriba izquierda", "Arriba centro", "Arriba derecha",
+                        "Abajo izquierda", "Abajo centro", "Abajo derecha"},
+                new String[] {"Top Left", "Top Center", "Top Right",
+                        "Bottom Left", "Bottom Center", "Bottom Right"},
+                0, true, false));
+        options.add(new Option(TAB_PERFORMANCE, 0, "NX_FPS_SIZE",
+                "Tamaño de superposición", "Overlay Size",
+                "Ajusta el tamaño del texto en pantalla",
+                "Adjusts the on-screen overlay size",
+                new String[] {"small", "medium", "large"},
+                new String[] {"PEQ", "MEDIO", "GRANDE"},
+                new String[] {"SMALL", "MED", "LARGE"},
+                1, false, false));
+        options.add(new Option(TAB_PERFORMANCE, 0, "NX_FPS_BG",
+                "Fondo de superposición", "Overlay Background",
+                "Oscuro usa un recuadro translúcido; Transparente muestra solo texto",
+                "Dark uses a translucent box; Transparent shows outlined text only",
+                new String[] {"dark", "transparent"},
+                new String[] {"OSCURO", "TRANSP."},
+                new String[] {"DARK", "TRANSPARENT"},
                 0, false, false));
 
         // PERFORMANCE -> Sub 1: Effects (Auto omits key from config.txt)
@@ -2696,6 +2722,9 @@ public class Launcher extends Activity {
                     else v = "720p";
                 }
             }
+            if ("NX_FPS_MODE".equals(o.key) && v == null) {
+                if ("1".equals(config.get("NX_SHOW_FPS"))) v = "simple";
+            }
             if (v != null) {
                 for (int k = 0; k < o.values.length; k++) {
                     if (o.values[k].equals(v)) {
@@ -2740,6 +2769,8 @@ public class Launcher extends Activity {
         boolean shadowsOn = shadows == null || "1".equals(shadows.values[shadows.pick]);
         Option touchShow = findOption("NX_TOUCH_SHOW");
         boolean touchOn = touchShow == null || "1".equals(touchShow.values[touchShow.pick]);
+        Option fpsModeOpt = findOption("NX_FPS_MODE");
+        boolean fpsOn = fpsModeOpt != null && !"off".equals(fpsModeOpt.values[fpsModeOpt.pick]);
         Option gpLayoutOpt = findOption("NX_GAMEPAD_LAYOUT");
         OT2Views.setXboxGamepadLayout(gpLayoutOpt != null && "1".equals(gpLayoutOpt.values[gpLayoutOpt.pick]));
 
@@ -2779,6 +2810,10 @@ public class Launcher extends Activity {
                     || "NX_STICK_SENSITIVITY".equals(o.key)
                     || "NX_CAMERA_SENSITIVITY".equals(o.key)) {
                 enabled = touchOn;
+            } else if ("NX_FPS_POS".equals(o.key)
+                    || "NX_FPS_SIZE".equals(o.key)
+                    || "NX_FPS_BG".equals(o.key)) {
+                enabled = fpsOn;
             }
             if (o.rowView != null) {
                 float alpha = enabled ? 1.0f : 0.36f;
@@ -3196,7 +3231,7 @@ public class Launcher extends Activity {
             config.put("NX_RENDER_RES", "720p");
             config.put("NX_RES", "720p");
         }
-        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX"}) config.remove(k);
+        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_SHOW_FPS"}) config.remove(k);
         writeConfig(new File(dataDir(), "config.txt"), config);
     }
 

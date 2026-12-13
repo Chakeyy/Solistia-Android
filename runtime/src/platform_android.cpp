@@ -1535,6 +1535,208 @@ void nx::plat::rumble(float strength) {
     if (strength > 0.0f) std::call_once(started, [] { nx::plat::start_thread(rumble_thread, nullptr, 256u << 10); });
 }
 
+namespace {
+
+// Lock-free 64-bit packed snapshot written once per second by metrics_thread and read by the present pass:
+//   [0..11]  temp_tenths  (0 = N/A, else 0.1 C)
+//   [12..23] power_tenths (0 = N/A, else 0.1 W)
+//   [24..31] battery_pct  (255 = N/A, else 0..100)
+//   [32..47] ram_mb       (0 = N/A, else MiB)
+//   [48]     charging
+//   [49]     valid
+std::atomic<uint64_t> g_metrics_packed{uint64_t(255) << 24};
+
+uint32_t read_self_rss_mb() {
+    FILE* f = std::fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long long size_p = 0, rss_p = 0;
+    const int n = std::fscanf(f, "%llu %llu", &size_p, &rss_p);
+    std::fclose(f);
+    if (n != 2 || rss_p == 0) return 0;
+    static const long page_sz = sysconf(_SC_PAGESIZE);
+    const uint64_t bytes = uint64_t(rss_p) * uint64_t(page_sz > 0 ? page_sz : 4096);
+    const uint64_t mb = bytes >> 20;
+    return uint32_t(std::min<uint64_t>(mb, 65535));
+}
+
+void metrics_thread(void*) {
+    nx::plat::set_thread_name("metrics");
+    nx::plat::pin_current_thread_to_little_cores("metrics");
+
+    ANativeActivity* activity = g_activity ? g_activity : (nx::plat::g_app ? nx::plat::g_app->activity : nullptr);
+    JNIEnv* env = nullptr;
+    if (!activity || !activity->vm || activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        for (;;) {
+            const uint32_t ram = read_self_rss_mb();
+            const uint64_t packed = (uint64_t(255) << 24) | (uint64_t(ram) << 32) | (1ull << 49);
+            g_metrics_packed.store(packed, std::memory_order_relaxed);
+            nx::plat::sleep_ns(1'000'000'000ull);
+        }
+    }
+
+    auto clear_exc = [env]() -> bool {
+        if (!env->ExceptionCheck()) return false;
+        env->ExceptionClear();
+        return true;
+    };
+    auto to_global = [env](jobject o) -> jobject {
+        jobject g = o ? env->NewGlobalRef(o) : nullptr;
+        if (o) env->DeleteLocalRef(o);
+        return g;
+    };
+
+    jobject act = activity->clazz;
+    jclass act_cls = env->GetObjectClass(act);
+    jmethodID get_service = act_cls ? env->GetMethodID(act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
+    clear_exc();
+    jmethodID reg_recv = act_cls ? env->GetMethodID(act_cls, "registerReceiver",
+                                                    "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;")
+                                 : nullptr;
+    clear_exc();
+    if (act_cls) env->DeleteLocalRef(act_cls);
+
+    // BatteryManager service (for BATTERY_PROPERTY_CURRENT_NOW and BATTERY_PROPERTY_CAPACITY).
+    jobject bm = nullptr;
+    jmethodID bm_get_long = nullptr;
+    if (get_service) {
+        jstring s_bm = env->NewStringUTF("batterymanager");
+        jobject o = env->CallObjectMethod(act, get_service, s_bm);
+        env->DeleteLocalRef(s_bm);
+        if (clear_exc()) o = nullptr;
+        bm = to_global(o);
+        if (bm) {
+            jclass bm_cls = env->GetObjectClass(bm);
+            bm_get_long = bm_cls ? env->GetMethodID(bm_cls, "getLongProperty", "(I)J") : nullptr;
+            clear_exc();
+            if (bm_cls) env->DeleteLocalRef(bm_cls);
+        }
+    }
+
+    // IntentFilter("android.intent.action.BATTERY_CHANGED") for sticky battery broadcasts.
+    jobject filter = nullptr;
+    jmethodID get_int_extra = nullptr;
+    if (reg_recv) {
+        jclass if_cls = env->FindClass("android/content/IntentFilter");
+        if (!clear_exc() && if_cls) {
+            jmethodID ctor = env->GetMethodID(if_cls, "<init>", "(Ljava/lang/String;)V");
+            if (!clear_exc() && ctor) {
+                jstring action = env->NewStringUTF("android.intent.action.BATTERY_CHANGED");
+                jobject fobj = env->NewObject(if_cls, ctor, action);
+                env->DeleteLocalRef(action);
+                if (clear_exc()) fobj = nullptr;
+                filter = to_global(fobj);
+            }
+            env->DeleteLocalRef(if_cls);
+        }
+        jclass intent_cls = env->FindClass("android/content/Intent");
+        if (!clear_exc() && intent_cls) {
+            get_int_extra = env->GetMethodID(intent_cls, "getIntExtra", "(Ljava/lang/String;I)I");
+            clear_exc();
+            env->DeleteLocalRef(intent_cls);
+        }
+    }
+
+    auto make_str = [&](const char* s) -> jstring {
+        jstring ls = env->NewStringUTF(s);
+        return static_cast<jstring>(to_global(ls));
+    };
+    jstring k_temp = make_str("temperature");
+    jstring k_volt = make_str("voltage");
+    jstring k_level = make_str("level");
+    jstring k_scale = make_str("scale");
+    jstring k_status = make_str("status");
+
+    double smooth_w = -1.0;
+
+    for (;;) {
+        if (!nx::plat::window_minimized()) {
+            uint32_t temp_tenths = 0;
+            uint32_t power_tenths = 0;
+            uint32_t bat_pct = 255;
+            bool charging = false;
+            double volts = 0.0;
+
+            if (reg_recv && filter && get_int_extra) {
+                jobject intent = env->CallObjectMethod(act, reg_recv, static_cast<jobject>(nullptr), filter);
+                if (clear_exc()) intent = nullptr;
+                if (intent) {
+                    const jint t = env->CallIntMethod(intent, get_int_extra, k_temp, -1);
+                    clear_exc();
+                    if (t > 0 && t <= 1200) temp_tenths = uint32_t(t);
+
+                    const jint v = env->CallIntMethod(intent, get_int_extra, k_volt, -1);
+                    clear_exc();
+                    if (v > 100000) volts = double(v) / 1e6;       // uV
+                    else if (v >= 1000) volts = double(v) / 1e3;   // mV (standard)
+                    else if (v > 0 && v < 20) volts = double(v);   // V
+
+                    const jint lvl = env->CallIntMethod(intent, get_int_extra, k_level, -1);
+                    clear_exc();
+                    const jint scl = env->CallIntMethod(intent, get_int_extra, k_scale, -1);
+                    clear_exc();
+                    if (lvl >= 0 && scl > 0) {
+                        const int pct = std::clamp((lvl * 100) / scl, 0, 100);
+                        bat_pct = uint32_t(pct);
+                    }
+
+                    const jint st = env->CallIntMethod(intent, get_int_extra, k_status, -1);
+                    clear_exc();
+                    charging = (st == 2 || st == 5);  // CHARGING or FULL
+
+                    env->DeleteLocalRef(intent);
+                }
+            }
+
+            if (bm && bm_get_long) {
+                if (bat_pct == 255) {
+                    const jlong cap = env->CallLongMethod(bm, bm_get_long, jint(4));  // BATTERY_PROPERTY_CAPACITY
+                    if (!clear_exc() && cap >= 0 && cap <= 100) bat_pct = uint32_t(cap);
+                }
+                const jlong cur = env->CallLongMethod(bm, bm_get_long, jint(2));  // BATTERY_PROPERTY_CURRENT_NOW
+                if (!clear_exc() && cur != 0 && cur != INT64_MIN && volts > 0.5) {
+                    const double abs_i = std::fabs(double(cur));
+                    // Android spec is uA, some OEMs report mA; >20,000 cleanly separates uA from mA under load.
+                    const double amps = (abs_i > 20000.0) ? (abs_i / 1e6) : (abs_i / 1e3);
+                    const double watts = amps * volts;
+                    if (watts >= 0.05 && watts <= 60.0) {
+                        smooth_w = (smooth_w < 0.0) ? watts : (smooth_w * 0.65 + watts * 0.35);
+                        power_tenths = uint32_t(std::clamp<long>(std::lround(smooth_w * 10.0), 1, 600));
+                    }
+                }
+            }
+
+            const uint32_t ram = read_self_rss_mb();
+            const uint64_t packed = (uint64_t(temp_tenths & 0xFFFu)) |
+                                    (uint64_t(power_tenths & 0xFFFu) << 12) |
+                                    (uint64_t(bat_pct & 0xFFu) << 24) |
+                                    (uint64_t(ram & 0xFFFFu) << 32) |
+                                    (uint64_t(charging ? 1u : 0u) << 48) |
+                                    (1ull << 49);
+            g_metrics_packed.store(packed, std::memory_order_relaxed);
+        }
+        nx::plat::sleep_ns(1'000'000'000ull);
+    }
+}
+
+}  // namespace
+
+nx::plat::SystemMetrics nx::plat::read_system_metrics() {
+    static std::once_flag started;
+    std::call_once(started, [] { nx::plat::start_thread(metrics_thread, nullptr, 256u << 10); });
+    const uint64_t p = g_metrics_packed.load(std::memory_order_relaxed);
+    SystemMetrics m;
+    const uint32_t t10 = uint32_t(p & 0xFFFu);
+    const uint32_t w10 = uint32_t((p >> 12) & 0xFFFu);
+    const uint32_t pct = uint32_t((p >> 24) & 0xFFu);
+    m.temp_c = t10 ? (float(t10) * 0.1f) : -1.0f;
+    m.power_w = w10 ? (float(w10) * 0.1f) : -1.0f;
+    m.battery_pct = (pct <= 100) ? int32_t(pct) : -1;
+    m.ram_mb = uint32_t((p >> 32) & 0xFFFFu);
+    m.charging = ((p >> 48) & 1ull) != 0;
+    m.valid = ((p >> 49) & 1ull) != 0;
+    return m;
+}
+
 // All-files access (Android 11+): needed to read Internal storage/<game title>. Asks for it by opening the system page.
 static bool has_all_files_access(android_app* app) {
     if (!app || !app->activity || !app->activity->vm) return true;
@@ -1614,19 +1816,35 @@ extern "C" void android_main(android_app* app) {
     // config.txt's NX_* lines become environment variables (the NVN layer reads its switches with getenv), without
     // overriding a variable already set. Android defaults: handheld (720p, the lighter GPU load).
     {
+        unsetenv("GRAPHICS");
         unsetenv("NX_STRETCH");
+        unsetenv("NX_SHOW_FPS");
+        unsetenv("NX_FPS_MODE");
+        unsetenv("NX_FPS_POS");
+        unsetenv("NX_FPS_SIZE");
+        unsetenv("NX_FPS_BG");
         unsetenv("NX_TOUCH_LAYOUT");
         unsetenv("NX_TOUCH_HIDDEN");
+        unsetenv("NX_MALI_SKIP_BOKEH_DOF");
+        unsetenv("NX_MALI_SKIP_SLATE_BLUR");
+        unsetenv("NX_MALI_SKIP_SSR");
+        unsetenv("NX_MALI_SKIP_CLOUD_SHADOW");
+        unsetenv("NX_MALI_SKIP_STORY_GLOW");
+        unsetenv("NX_MALI_FAST_BLOOM");
+        unsetenv("NX_MALI_HALF_TEX");
+        unsetenv("NX_MALI_LOW_SHADOWS");
         std::ifstream f(g_root + "/config.txt");
         std::string line;
         while (std::getline(f, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
             auto eq = line.find('=');
-            if (line.rfind("NX_", 0) == 0 && eq != std::string::npos) {
+            if (eq != std::string::npos) {
                 const std::string key = line.substr(0, eq);
-                const std::string value = line.substr(eq + 1);
-                // Launcher and NativeActivity share a process: update NX_* keys from config.txt across launches.
-                setenv(key.c_str(), value.c_str(), 1);
+                if (key.rfind("NX_", 0) == 0 || key == "GRAPHICS") {
+                    const std::string value = line.substr(eq + 1);
+                    // Launcher and NativeActivity share a process: update NX_* and GRAPHICS keys across launches.
+                    setenv(key.c_str(), value.c_str(), 1);
+                }
             }
         }
         // NX_HANDHELD=0 in config.txt (the launcher's TV mode): docked, 1080p. svc_am.cpp tests only whether the variable

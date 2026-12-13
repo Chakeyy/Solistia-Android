@@ -160,13 +160,24 @@ struct AudioDiagnostics {
     uint64_t truncations = 0, max_pending = 0;
     uint64_t latency_ok = 0, latency_early = 0;
 };
+// Lightweight 1 Hz host telemetry for the in-game performance overlay (Android; empty elsewhere).
+struct SystemMetrics {
+    float temp_c = -1.0f;       // battery temperature in Celsius (< 0 if unavailable)
+    float power_w = -1.0f;      // smoothed battery power draw in Watts (< 0 if unavailable)
+    int32_t battery_pct = -1;   // 0..100 (< 0 if unavailable)
+    uint32_t ram_mb = 0;        // process RSS in MiB (0 if unavailable)
+    bool charging = false;
+    bool valid = false;
+};
 #if defined(__ANDROID__)
 AudioDiagnostics audio_diagnostics();
+SystemMetrics read_system_metrics();
 void purge_heap();
 bool show_keyboard(const std::u16string& title, const std::u16string& hint, const std::u16string& initial,
                    uint32_t max_len, std::u16string& out_text);
 #else
 inline AudioDiagnostics audio_diagnostics() { return {}; }
+inline SystemMetrics read_system_metrics() { return {}; }
 inline void purge_heap() {}
 inline bool show_keyboard(const std::u16string&, const std::u16string&, const std::u16string&, uint32_t,
                           std::u16string&) {

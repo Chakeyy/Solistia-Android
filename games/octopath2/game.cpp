@@ -27,7 +27,7 @@ const game::Info game::kInfo = {
     "65619A04B8A04B10" /* Base 1.0.0 */
 };
 
-static constexpr const char* kPerfBuildTag = "v0.2.1-beta";
+static constexpr const char* kPerfBuildTag = "v0.2.2-beta";
 
 namespace {
 
@@ -139,8 +139,9 @@ void game::after_init() {
 void game::renderer_start() {
     static std::atomic<bool> started{false};
     if (started.exchange(true)) return;
-    log("octopath2 build: %s (UE4 4.27.2 cross-GPU: restore full-res UE4 texture streaming, 60/MAX FPS, redesigned touch controls, Android 10 & rendering fixes)",
-        kPerfBuildTag);
+    const char* gfx_preset = std::getenv("GRAPHICS");
+    log("octopath2 build: %s (GRAPHICS=%s; fix GRAPHICS preset export, full-res UE4 texture streaming, 60/MAX FPS, redesigned touch controls, Android 10 & rendering fixes)",
+        kPerfBuildTag, (gfx_preset && *gfx_preset) ? gfx_preset : "unset");
 #if defined(__ANDROID__)
     setenv("NX_CLEARS_V2", "1", 0);
     setenv("NX_LOAD_CLEAR", "0", 0);
