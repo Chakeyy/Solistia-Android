@@ -27,7 +27,7 @@ const game::Info game::kInfo = {
     "65619A04B8A04B10" /* Base 1.0.0 */
 };
 
-static constexpr const char* kPerfBuildTag = "v0.2.0-beta";
+static constexpr const char* kPerfBuildTag = "v0.2.1-beta";
 
 namespace {
 
@@ -69,9 +69,10 @@ void game::after_init() {
 #else
     setenv("NX_GAME_LANGUAGES", "en-us ja fr de it es ko zh-hans zh-hant", 0);
 #endif
-    // Inject lean UE4 streaming/GC settings on Android to keep VAMM/anon RAM below lmkd kill thresholds
-    // (DefaultScalability.ini asks for 800..3000 MB PoolSize), and unlock UE4's hardcoded 30 fps Switch
-    // DeviceProfile when NX_FPS_CAP is 0 (MAX) or > 30 so host pace_present() handles exact pacing.
+    // Keep native Switch UE4 texture streaming pool (explicitly disabling LimitPoolSizeToVRAM so
+    // FSwitchPageCache's pre-committed VAMM never starves streamed trees/world map down to 32x32/64x64 mips),
+    // and unlock UE4's hardcoded 30 fps Switch DeviceProfile when NX_FPS_CAP is 0 (MAX) or > 30 so host
+    // pace_present() handles exact pacing.
     std::string cap_str;
     if (const char* e = std::getenv("NX_FPS_CAP"); e && *e) cap_str = e;
     else cap_str = plat::setting("NX_FPS_CAP");
@@ -79,19 +80,18 @@ void game::after_init() {
     const int fps_cap = has_cap ? std::atoi(cap_str.c_str()) : 30;
     const bool unlock_fps = has_cap && (fps_cap == 0 || fps_cap > 30);
 
-    const char* gfx_env = std::getenv("GRAPHICS");
-    const bool high_gfx = gfx_env && std::strcmp(gfx_env, "high") == 0;
-    int pool_mb = high_gfx ? 450 : 320;
+    int opt_pool_mb = 0;
     if (const char* e = std::getenv("NX_UE4_STREAM_POOL_MB"); e && *e) {
         int v = std::atoi(e);
-        if (v >= 128 && v <= 2048) pool_mb = v;
+        if (v >= 128 && v <= 2048) opt_pool_mb = v;
     }
 
     std::string eng_ini =
         "[SystemSettings]\n"
-        "r.Streaming.PoolSize=" + std::to_string(pool_mb) + "\n"
-        "r.Streaming.LimitPoolSizeToVRAM=1\n"
-        "r.Streaming.MaxTempMemoryAllowed=32\n";
+        "r.Streaming.LimitPoolSizeToVRAM=0\n";
+    if (opt_pool_mb > 0) {
+        eng_ini += "r.Streaming.PoolSize=" + std::to_string(opt_pool_mb) + "\n";
+    }
     if (unlock_fps) {
         const int sync_interval = (fps_cap == 0) ? 0 : 1;
         const std::string si = std::to_string(sync_interval);
@@ -124,10 +124,11 @@ void game::after_init() {
             "FrameRateLimit=0.000000\n";
         add_virtual_file("Majesty/Config/UserDeviceProfiles.ini", std::move(dp_ini));
         add_virtual_file("Majesty/Config/UserGameUserSettings.ini", std::move(gus_ini));
-        log("octopath2: unlocked UE4 FPS via virtual User*.ini (NX_FPS_CAP=%d, rhi.syncinterval=%d, StreamPool=%d MB)",
-            fps_cap, sync_interval, pool_mb);
+        log("octopath2: unlocked UE4 FPS via virtual User*.ini (NX_FPS_CAP=%d, rhi.syncinterval=%d, LimitPoolSizeToVRAM=0%s)",
+            fps_cap, sync_interval, opt_pool_mb ? ", custom StreamPool" : "");
     } else {
-        log("octopath2: virtual UserEngine.ini active (StreamPool=%d MB)", pool_mb);
+        log("octopath2: virtual UserEngine.ini active (LimitPoolSizeToVRAM=0%s)",
+            opt_pool_mb ? ", custom StreamPool" : "");
     }
     eng_ini +=
         "\n[/Script/Engine.GarbageCollectionSettings]\n"
@@ -138,7 +139,7 @@ void game::after_init() {
 void game::renderer_start() {
     static std::atomic<bool> started{false};
     if (started.exchange(true)) return;
-    log("octopath2 build: %s (UE4 4.27.2 cross-GPU: 60/MAX FPS, redesigned touch controls, Android 10 fix, landscape/flicker/Xclipse fixes, RAM/VRAM optimizations)",
+    log("octopath2 build: %s (UE4 4.27.2 cross-GPU: restore full-res UE4 texture streaming, 60/MAX FPS, redesigned touch controls, Android 10 & rendering fixes)",
         kPerfBuildTag);
 #if defined(__ANDROID__)
     setenv("NX_CLEARS_V2", "1", 0);
