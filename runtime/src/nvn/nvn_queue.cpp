@@ -39,6 +39,7 @@ extern std::atomic<uint64_t> g_tick_calls, g_yield_calls, g_sleep_calls;
 namespace nx::nvn {
 
 extern std::atomic<uint64_t> g_linear_uploads;  // nvn_upload.cpp
+int64_t gpu_busy_last_frame_ns();               // nvn_gpu_busy.cpp
 
 namespace {
 std::atomic<int32_t> g_window_crop_x{0};
@@ -194,6 +195,7 @@ std::map<uint64_t, uint64_t> g_q_called, g_q_done;
 std::atomic<uint64_t> g_sub_blocked{0};
 std::atomic<uint64_t> g_b2b_pending{0};
 std::atomic<uint64_t> g_b2t_snap_submits{0};
+std::atomic<uint64_t> g_sync_polls{0}, g_sync_poll_pending{0};
 
 bool sync_loose() {
     static const bool on = std::getenv("NX_SYNC_LOOSE") != nullptr;
@@ -267,6 +269,14 @@ void log_wait_sites() {
         std::snprintf(b, sizeof b, "; b2t_snap %llu", (unsigned long long)snapped);
         line += b;
     }
+    const uint64_t polls = g_sync_polls.exchange(0);
+    const uint64_t pending = g_sync_poll_pending.exchange(0);
+    if (polls) {
+        char b[80];
+        std::snprintf(b, sizeof b, "; sync poll %llu (%llu pending)", (unsigned long long)polls,
+                      (unsigned long long)pending);
+        line += b;
+    }
     log("nvn: game waits on the replay over 600 presents%s", line.c_str());
 }
 
@@ -307,16 +317,48 @@ void signal_video_sync(uint64_t guest_sync) { signal_sync(guest_sync); }
 
 namespace {
 
-// NVNsyncWaitResult (const NVNsync*, u64 timeout). Always 0 (already signaled), as before: a fenced submit is waited
-// for whatever the timeout, 2 s at most (then the GPU hung and the process ends). Correct results before latency.
+// NVNsyncWaitResult (const NVNsync*, u64 timeout).
+// For timeout == 0 (non-blocking poll, e.g. UE4 FNVNFence::IsSignaled() checking whether a staging buffer /
+// CommandBufferFenceSync submit has been replayed yet): return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED (2) while
+// the fenced submit is still queued on the replay thread so the game never overwrites staging buffers mid-replay
+// and never stalls the main thread. For timeout > 0: block until the fenced submit finishes replaying (and any
+// pending write-backs/readbacks complete), then return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED (0).
 void SyncWait(CPU& c) {
     auto* s = get<Sync>(c.x[0]);
+    const uint64_t timeout = c.x[1];
     tl("syncwait>");
-    if (s) wait_submits(s->seq.load(), kWaitSync);
-    if (s) worker_wait(s->job);
+    if (s) {
+        const uint64_t seq = s->seq.load(std::memory_order_acquire);
+        if (seq && !sync_loose()) {
+            if (timeout == 0) {
+                g_sync_polls.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard lk(g_sub_lock);
+                if (g_sub_done < seq) {
+                    g_sync_poll_pending.fetch_add(1, std::memory_order_relaxed);
+                    tl("syncwait<");
+                    c.x[0] = 2;  // NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED
+                    return;
+                }
+            } else {
+                wait_submits(seq, kWaitSync);
+            }
+        }
+        if (uint64_t job = s->job.load(std::memory_order_acquire)) worker_wait(job);
+    }
     tl("syncwait<");
-    if (uint64_t serial = s ? s->serial.load() : 0) gpu_wait(serial);
+    if (uint64_t serial = s ? s->serial.load(std::memory_order_acquire) : 0) gpu_wait(serial);
     c.x[0] = 0;
+}
+
+void walk_fence_syncs(const CmdList& list, int depth, std::vector<uint64_t>& out) {
+    if (depth > 8) return;
+    for (const Cmd& c : list.cmds) {
+        if (c.op == Cmd::FenceSync && c.a[0]) {
+            out.push_back(c.a[0]);
+        } else if (c.op == Cmd::CallList) {
+            if (auto sub = command_list(c.a[0])) walk_fence_syncs(*sub, depth + 1, out);
+        }
+    }
 }
 
 // ---- queues -----------------------------------------------------------------------------------------------------
@@ -381,16 +423,40 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
     }
     const bool has_b2b = worker_enabled() && lists_have_b2b(lists);
     if (has_b2b) g_b2b_pending.fetch_add(1, std::memory_order_release);
+    std::vector<uint64_t> fenced_syncs;
+    for (const auto& l : lists) {
+        if (l) walk_fence_syncs(*l, 0, fenced_syncs);
+    }
+    uint64_t seq = 0;
     {
         std::lock_guard lk(g_sub_lock);
-        g_sub_called++;
+        seq = ++g_sub_called;
         g_q_called[queue]++;
     }
+    for (uint64_t sg : fenced_syncs) {
+        if (auto* s = get<Sync>(sg)) {
+            s->serial.store(0, std::memory_order_release);
+            s->job.store(0, std::memory_order_release);
+            s->seq.store(seq, std::memory_order_release);
+            s->signaled.store(false, std::memory_order_release);
+        }
+    }
     tl("submit-call");
-    worker_run([lists = std::move(lists), deferred, queue, has_b2b] {
+    worker_run([lists = std::move(lists), deferred, queue, has_b2b, fenced_syncs = std::move(fenced_syncs), seq] {
         tl("replay>");
         gpu_submit(lists, deferred);
         tl("replay<");
+        if (!fenced_syncs.empty()) {
+            const uint64_t ser = gpu_serial();
+            for (uint64_t sg : fenced_syncs) {
+                if (auto* s = get<Sync>(sg)) {
+                    if (s->seq.load(std::memory_order_acquire) == seq) {
+                        s->serial.store(ser, std::memory_order_release);
+                        s->signaled.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        }
         if (has_b2b) g_b2b_pending.fetch_sub(1, std::memory_order_release);
         submit_done(queue);
     });
@@ -699,22 +765,31 @@ void WindowSetPresentInterval(CPU& c) {
 void pace_present(int interval) {
     static const bool off = std::getenv("NX_NO_FRAME_LIMIT") != nullptr;
     static uint64_t next = 0;
-    if (off || interval <= 0) return;
-    static const uint64_t cap_period_ns = []() -> uint64_t {
+    if (off) return;
+    static const int cap_fps = []() -> int {
         const char* e = std::getenv("NX_FPS_CAP");
-        int fps = e ? std::atoi(e) : 0;
-        if (fps <= 0 || fps >= 60) return 0;
-        uint64_t p = 1'000'000'000ull / uint64_t(fps);
-        log("nvn: NX_FPS_CAP=%d: pacing presents to >= %.2f ms", fps, double(p) / 1e6);
-        return p;
+        if (!e || !*e) return -1;
+        int fps = std::atoi(e);
+        if (fps == 0) {
+            log("nvn: NX_FPS_CAP=0: uncapped frame pacing (MAX)");
+            return 0;
+        }
+        if (fps > 0 && fps <= 240) {
+            log("nvn: NX_FPS_CAP=%d: pacing presents to >= %.2f ms", fps, 1000.0 / double(fps));
+            return fps;
+        }
+        return -1;
     }();
+    if (cap_fps == 0 || (cap_fps < 0 && interval <= 0)) return;
     uint64_t now = plat::monotonic_ns();
     if (next > now) plat::sleep_ns(next - now), now = plat::monotonic_ns();
     static uint64_t presents = 0, at2 = 0;  // how often the game asks for 30 fps (interval 2), per 600 presents
     at2 += interval >= 2;
     if (++presents % 600 == 0)
         log("nvn: %llu of the last 600 presents at interval >= 2", (unsigned long long)at2), at2 = 0, log_wait_sites();
-    uint64_t period = std::max(uint64_t(interval) * display_period_ns(), cap_period_ns);
+    uint64_t period = (cap_fps > 0)
+        ? (1'000'000'000ull / uint64_t(cap_fps))
+        : (uint64_t(interval) * display_period_ns());
     next = (next > now || now - next < period ? next : now) + period;
 }
 
@@ -748,7 +823,12 @@ void QueuePresentTexture(CPU& c) {
             queued[next_slot] = worker_run([texture, crop, origin] { gpu_present(texture, crop.data(), origin); });
             next_slot ^= 1;
         }
-        if (work_from) plat::perf_hint_frame(int64_t(plat::monotonic_ns() - work_from));
+        if (work_from) {
+            int64_t dur = int64_t(plat::monotonic_ns() - work_from);
+            const int64_t gpu_ns = gpu_busy_last_frame_ns();
+            if (gpu_ns > dur) dur = gpu_ns;
+            plat::perf_hint_frame(dur);
+        }
         pace_present(w->interval);
     }
     work_from = plat::monotonic_ns();

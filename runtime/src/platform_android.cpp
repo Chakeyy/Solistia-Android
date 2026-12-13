@@ -101,6 +101,19 @@ void decommit(uint64_t addr, uint64_t size) {
     mprotect(reinterpret_cast<void*>(addr), size, PROT_NONE);
 }
 
+void release_pages(uint64_t addr, uint64_t size) {
+    const uint64_t lo = (addr + 0xFFFull) & ~0xFFFull;
+    const uint64_t hi = (addr + size) & ~0xFFFull;
+    if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);
+}
+
+void purge_heap() {
+#ifndef M_PURGE
+#define M_PURGE (-101)
+#endif
+    mallopt(M_PURGE, 0);
+}
+
 // ---- threads and time -----------------------------------------------------------------------------------------
 
 struct ThreadStart {
@@ -417,6 +430,16 @@ uint64_t read_at(FILE* f, int64_t off, void* buf, uint64_t size) {
         if (n <= 0) break;
         done += uint64_t(n);
     }
+    static const bool drop_cache = [] {
+        const char* e = std::getenv("NX_NO_FADVISE");
+        return !(e && e[0] == '1');
+    }();
+    if (drop_cache && done >= (64ull << 10) && off >= 0) {
+        const off_t page_sz = 4096;
+        const off_t start = (off_t(off) + page_sz - 1) & ~(page_sz - 1);
+        const off_t end = off_t(off + int64_t(done)) & ~(page_sz - 1);
+        if (end > start) posix_fadvise(fd, start, end - start, POSIX_FADV_DONTNEED);
+    }
     return done;
 }
 bool make_dirs(const std::string& path) {
@@ -485,6 +508,14 @@ void screen_size(uint32_t& w, uint32_t& h) {
     ANativeWindow_release(win);
     w = uint32_t(std::max(a, b));  // landscape
     h = uint32_t(std::min(a, b));
+}
+
+float screen_smallest_width_dp() {
+    if (g_app && g_app->config) {
+        const int32_t sw = AConfiguration_getSmallestScreenWidthDp(g_app->config);
+        if (sw > 0) return float(sw);
+    }
+    return 392.0f;
 }
 
 // The render size: resolution=WxH if set, else the screen's size times the render scale (render_scale=0.5..1, or
@@ -895,6 +926,10 @@ void request_frame_rate(ANativeWindow* w) {
     if (!e) {
         const char* cap = getenv("NX_FPS_CAP");
         const std::string cap_cfg = (cap && *cap) ? std::string(cap) : nx::plat::setting("NX_FPS_CAP");
+        if (!cap_cfg.empty() && std::atoi(cap_cfg.c_str()) == 0) {
+            nx::log("android: NX_FPS_CAP=0 (uncapped): leaving panel at native refresh rate");
+            return;
+        }
         const int fps = cap_cfg.empty() ? 60 : std::atoi(cap_cfg.c_str());
         hz = (fps >= 24 && fps <= 120) ? float(fps) : 60.0f;
     }
@@ -1580,6 +1615,8 @@ extern "C" void android_main(android_app* app) {
     // overriding a variable already set. Android defaults: handheld (720p, the lighter GPU load).
     {
         unsetenv("NX_STRETCH");
+        unsetenv("NX_TOUCH_LAYOUT");
+        unsetenv("NX_TOUCH_HIDDEN");
         std::ifstream f(g_root + "/config.txt");
         std::string line;
         while (std::getline(f, line)) {

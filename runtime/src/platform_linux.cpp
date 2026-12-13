@@ -123,6 +123,13 @@ void decommit(uint64_t addr, uint64_t size) {
     mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE);
 }
 
+void release_pages(uint64_t addr, uint64_t size) {
+    const uint64_t page = uint64_t(getpagesize());
+    const uint64_t lo = (addr + page - 1) & ~(page - 1);
+    const uint64_t hi = (addr + size) & ~(page - 1);
+    if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);
+}
+
 // ---- threads and time -----------------------------------------------------------------------------------------
 
 struct ThreadStart {
@@ -280,6 +287,7 @@ void window_size(uint32_t& w, uint32_t& h) {
 }
 
 void screen_size(uint32_t& w, uint32_t& h) { window_size(w, h); }
+float screen_smallest_width_dp() { return 392.0f; }
 float default_render_scale() { return 1.0f; }
 
 // ---- input: first SDL gamepad + keyboard (sampled on the main thread) -----------------------------------------

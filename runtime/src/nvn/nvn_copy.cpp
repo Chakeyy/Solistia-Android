@@ -275,7 +275,12 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
     const bool dst_bc = dst_tex && (bc_host_decode(dst_tex->format) ||
                                     (dst_tex->format >= 0x41 && dst_tex->format <= 0x50) ||
                                     (dst_tex->format >= 0x79 && dst_tex->format <= 0x94));
-    GpuImage* dst = dst_bc ? fill_target(cb, c.a[1]) : ensure_contents(cb, c.a[1]);
+    // Streamed mipmapped textures (both BC/ASTC and uncompressed RGBA8/BGRA8 such as UE4 Landscape heightmaps &
+    // weightmaps reallocated via AsyncReallocateTexture2D): never mark them as render targets (`rendered = true`),
+    // otherwise TextureFinalize/Texture::~Texture skips retirement, routes them into g_reusable, and leaves them
+    // in TRANSFER_DST_OPTIMAL (causing pass breaks and stale heightmap aliasing across pool reuse).
+    const bool dst_streamed = dst_bc || (src && !src->rendered && dst_tex && dst_tex->levels > 1);
+    GpuImage* dst = dst_streamed ? fill_target(cb, c.a[1]) : ensure_contents(cb, c.a[1]);
     if (!src || !dst) return;
     // NX_HUD_1080: a rectangle on a 1920x1080 image of a 1280x720 texture is taken 3/2 (the frame's copy into the
     // window texture: both scaled, a plain copy; one side only: a blit that scales).
@@ -393,7 +398,7 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
         return;
     }
     if (same) general_barrier(cb, *dst);
-    if (dst_bc || compressed(dst->format)) {
+    if ((dst_streamed || compressed(dst->format)) && !dst->rendered) {
         dst->texels = true;
         dst->uploaded = true;
         dst->alpha_opaque = 2u;

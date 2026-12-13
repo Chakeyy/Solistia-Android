@@ -117,6 +117,18 @@ const std::string* find_virtual(const fs::path& resolved) {
     if (resolved.empty()) return nullptr;
     return find_virtual_str(utf8(resolved));
 }
+
+bool virtual_has_dir(const std::string& rel) {
+    if (g_virtual.empty() || rel.empty()) return false;
+    std::string prefix = virtual_key(fs::u8path(rel));
+    while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+    if (prefix.empty()) return true;
+    prefix.push_back('/');
+    for (const auto& [key, _] : g_virtual) {
+        if (key.size() > prefix.size() && key.compare(0, prefix.size(), prefix) == 0) return true;
+    }
+    return false;
+}
 struct Dir {
     std::vector<fs::directory_entry> entries;
     std::vector<std::pair<std::string, nxi::GameImage::Entry>> image;  // a folder of the game image's RomFS
@@ -455,7 +467,7 @@ void GetEntryType(CPU& c) {  // (DirectoryEntryType* out, path)
         }
         const nxi::GameImage::Entry* e = game_image()->find(rel);
         if (e) st<uint32_t>(c.x[0], e->dir ? 0 : 1);
-        else if (mod_has_dir(rel)) st<uint32_t>(c.x[0], 0), e = &kModDir;
+        else if (mod_has_dir(rel) || virtual_has_dir(rel)) st<uint32_t>(c.x[0], 0), e = &kModDir;
         c.x[0] = e ? kOk : kPathNotFound;
         return;
     }
@@ -485,7 +497,9 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         g_files[h] = std::make_shared<File>(v, guest);
         st<uint64_t>(c.x[0], h);
         note_open("OpenFile", guest, "virtual");
-        if (trace_fs()) log("fs: OpenFile(%s) -> virtual, %zu bytes", guest.c_str(), v->size());
+        static uint32_t s_virt_logs = 0;
+        if (trace_fs() || s_virt_logs++ < 16)
+            log("fs: OpenFile(%s) -> virtual, %zu bytes", guest.c_str(), v->size());
         c.x[0] = kOk;
         return;
     }

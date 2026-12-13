@@ -66,6 +66,7 @@ struct Touch {
     Stick stick;
     uint64_t button;
     uint64_t down_ns;
+    bool is_dpad = false;
 };
 std::vector<Touch> g_touches;
 // A quick tap still reaches the game: a button let go sooner than kMinHoldNs after it went down stays held until
@@ -85,8 +86,8 @@ uint64_t g_last_touch_ns = 0;  // the drawn controls dim after kTouchIdleNs with
 constexpr uint64_t kTouchIdleNs = 8'000'000'000;
 
 constexpr float kDebugTraceBtnX = 0.500f;
-constexpr float kDebugTraceBtnY = 0.070f;
-constexpr float kDebugTraceBtnR = 0.036f;
+constexpr float kDebugTraceBtnY = 0.055f;
+constexpr float kDebugTraceBtnR = 0.030f;
 std::atomic<uint64_t> g_debug_trace_flash_until_ns{0};
 
 bool debug_trace_button_enabled() {
@@ -100,7 +101,7 @@ bool debug_trace_button_enabled() {
 bool hit_debug_trace_button(float nx, float ny, float aspect) {
     const float dx = (nx - kDebugTraceBtnX) * aspect;
     const float dy = ny - kDebugTraceBtnY;
-    const float r = kDebugTraceBtnR * 1.15f;
+    const float r = kDebugTraceBtnR * 1.45f;
     return dx * dx + dy * dy <= r * r;
 }
 
@@ -289,6 +290,7 @@ int32_t on_input(android_app*, AInputEvent* e) {
     int32_t action = AMotionEvent_getAction(e);
     int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
     size_t index = size_t((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    const uint64_t now = monotonic_ns();
     if (debug_trace_button_enabled() &&
         (kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_POINTER_DOWN)) {
         if (ANativeWindow* w = android_window()) {
@@ -303,8 +305,13 @@ int32_t on_input(android_app*, AInputEvent* e) {
             }
         }
     }
-    if (!touch_enabled()) return 0;  // NX_TOUCH_SHOW=0
-    const uint64_t now = monotonic_ns();
+    if (kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+        g_last_touch_ns = now;
+    }
+    if (!touch_enabled()) {  // NX_TOUCH_SHOW=0
+        if (kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_POINTER_DOWN) g_gamepad = false;
+        return 0;
+    }
     g_last_touch_ns = now;
     if (ANativeWindow* w = android_window()) {
         g_w = float(ANativeWindow_getWidth(w));
@@ -323,11 +330,12 @@ int32_t on_input(android_app*, AInputEvent* e) {
             uint64_t b = touch_hit(x / g_w, y / g_h, g_w / g_h);
             bool left = !b && touch_stick_side(x / g_w);
             Stick stick = b ? kNoStick : left ? kLeftStick : touch_right_stick() ? kRightStick : kNoStick;
-            if (b || stick) g_touches.push_back({id, x, y, x, y, stick, b, now});
+            const bool is_dpad = (b & (kUp | kDown | kLeft | kRight)) != 0;
+            if (b || stick) g_touches.push_back({id, x, y, x, y, stick, b, now, is_dpad});
         } else {
             bool left = x < g_w * 0.5f;
             g_touches.push_back({id, x, y, x, y, left ? kLeftStick : kNoStick,
-                                 left ? 0 : touch_button(x, y), now});
+                                 left ? 0 : touch_button(x, y), now, false});
         }
     } else if (kind == AMOTION_EVENT_ACTION_UP || kind == AMOTION_EVENT_ACTION_POINTER_UP ||
                kind == AMOTION_EVENT_ACTION_CANCEL) {
@@ -359,7 +367,12 @@ int32_t on_input(android_app*, AInputEvent* e) {
                     t.x = AMotionEvent_getX(e, k);
                     t.y = AMotionEvent_getY(e, k);
                     if (t.stick == kNoStick) {
-                        t.button = drawn ? touch_hit(t.x / g_w, t.y / g_h, g_w / g_h) : touch_button(t.x, t.y);
+                        if (drawn) {
+                            t.button = t.is_dpad ? touch_hit_dpad_slide(t.x / g_w, t.y / g_h, g_w / g_h)
+                                                 : touch_hit(t.x / g_w, t.y / g_h, g_w / g_h);
+                        } else {
+                            t.button = touch_button(t.x, t.y);
+                        }
                     }
                 }
         }
@@ -415,23 +428,25 @@ void read_pad(PadState& p) {
 size_t touch_overlay(OverlayShape* out, size_t max) {
     size_t n = 0, k = 0;
     const TouchButton* b = touch_buttons(n);
-    auto append_debug_btn = [&] {
-        if (!debug_trace_button_enabled() || k >= max) return;
-        const bool flashed = monotonic_ns() < g_debug_trace_flash_until_ns.load(std::memory_order_relaxed);
-        out[k++] = {kDebugTraceBtnX, kDebugTraceBtnY, kDebugTraceBtnR, flashed ? 0.85f : 0.30f,
-                    touch_label(kGlyphL, kGlyphDigit0)};
-    };
-    if (!n) {
-        append_debug_btn();
-        return k;
-    }
     std::lock_guard lk(g_in);
-    if (g_gamepad || !touch_enabled() || touch_hidden()) {
-        append_debug_btn();
+    const uint64_t now = monotonic_ns();
+    auto append_debug_btn = [&](float shade, bool hide_unless_flashed) {
+        if (!debug_trace_button_enabled() || k >= max) return;
+        const bool flashed = now < g_debug_trace_flash_until_ns.load(std::memory_order_relaxed);
+        if (hide_unless_flashed && !flashed) return;
+        out[k++] = {kDebugTraceBtnX, kDebugTraceBtnY, kDebugTraceBtnR,
+                    flashed ? 0.85f : std::min(1.0f, 0.22f * shade),
+                    touch_shape_payload(touch_label(kGlyphL, kGlyphDigit0), kOverlayCircle, flashed)};
+    };
+    if (!n || g_gamepad || !touch_enabled() || touch_hidden()) {
+        // Auto-hide completely while using a controller (or after 8 s idle when touch controls are hidden);
+        // tapping top-center directly still captures and briefly flashes the button without waking touch UI.
+        const bool recently_touched = (!g_gamepad && g_last_touch_ns != 0 && now - g_last_touch_ns <= kTouchIdleNs);
+        append_debug_btn(touch_opacity_scale(), !recently_touched);
         return k;
     }
     // Dimmed to a third while nobody touches the screen (cutscenes, videos), back at once on the next touch.
-    const bool idle = g_touches.empty() && monotonic_ns() - g_last_touch_ns > kTouchIdleNs;
+    const bool idle = g_touches.empty() && now - g_last_touch_ns > kTouchIdleNs;
     const float shade = touch_opacity_scale() * (idle ? 0.35f : 1.0f);
     const Touch* stick = nullptr;
     const Touch* camera = nullptr;
@@ -442,25 +457,40 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
         held |= t.button;
     }
     for (const auto& l : g_latched) held |= l.button;
-    for (size_t i = 0; i < n && k < max; i++)
-        out[k++] = {b[i].x, b[i].y, b[i].r, std::min(1.0f, (held & b[i].button ? 0.5f : 0.2f) * shade), b[i].label};
-    // A stick under the thumb: its ring where the finger went down and the knob where it is now.
-    auto draw_stick = [&](const Touch& t) {
-        if (k + 2 > max) return;
-        float r = 0.12f, dx = (t.x - t.x0) / g_h, dy = (t.y - t.y0) / g_h;
-        float len = std::hypot(dx, dy), s = len > r ? r / len : 1.f;
-        out[k++] = {t.x0 / g_w, t.y0 / g_h, r, std::min(1.0f, 0.14f * shade)};
-        out[k++] = {(t.x0 / g_h + dx * s) * g_h / g_w, t.y0 / g_h + dy * s, 0.055f, std::min(1.0f, 0.45f * shade)};
-    };
-    if (stick) {
-        draw_stick(*stick);
-    } else if (k < max) {  // where the stick goes
+    for (size_t i = 0; i < n && k < max; i++) {
+        if (b[i].kind == kOverlayDpadCross) {
+            const uint32_t arm_mask = ((held & kUp) ? 1u : 0u) | ((held & kDown) ? 2u : 0u) |
+                                      ((held & kLeft) ? 4u : 0u) | ((held & kRight) ? 8u : 0u);
+            out[k++] = {b[i].x, b[i].y, b[i].r, std::min(1.0f, 0.22f * shade),
+                        touch_shape_payload(arm_mask, kOverlayDpadCross, arm_mask != 0u)};
+        } else {
+            const bool is_held = (held & b[i].button) != 0;
+            out[k++] = {b[i].x, b[i].y, b[i].r, std::min(1.0f, (is_held ? 0.50f : 0.22f) * shade),
+                        touch_shape_payload(b[i].label, b[i].kind, is_held)};
+        }
+    }
+    // Left analog stick: OT2 compass well + tactile double-ring thumb cap. Right-half camera drag stays invisible.
+    if (touch_stick_visible()) {
         float sx, sy, sr;
         touch_stick_rest(sx, sy, sr);
-        out[k++] = {sx, sy, sr, std::min(1.0f, 0.08f * shade)};
+        if (stick && k + 2 <= max) {
+            const float dx = (stick->x - stick->x0) / g_h;
+            const float dy = (stick->y - stick->y0) / g_h;
+            const float len = std::hypot(dx, dy);
+            const float s = len > sr ? sr / len : 1.f;
+            out[k++] = {stick->x0 / g_w, stick->y0 / g_h, sr, std::min(1.0f, 0.24f * shade),
+                        touch_shape_payload(0u, kOverlayStickWell, true)};
+            out[k++] = {(stick->x0 / g_h + dx * s) * g_h / g_w, stick->y0 / g_h + dy * s, sr * 0.45f,
+                        std::min(1.0f, 0.50f * shade), touch_shape_payload(0u, kOverlayStickCap, true)};
+        } else if (k + 2 <= max) {
+            out[k++] = {sx, sy, sr, std::min(1.0f, 0.16f * shade),
+                        touch_shape_payload(0u, kOverlayStickWell, false)};
+            out[k++] = {sx, sy, sr * 0.44f, std::min(1.0f, 0.24f * shade),
+                        touch_shape_payload(0u, kOverlayStickCap, false)};
+        }
     }
-    if (camera) draw_stick(*camera);
-    append_debug_btn();
+    (void)camera;
+    append_debug_btn(shade, false);
     return k;
 }
 

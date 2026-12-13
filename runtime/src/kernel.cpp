@@ -33,6 +33,7 @@ std::unordered_map<uint32_t, std::shared_ptr<KObject>> g_handles;
 uint32_t g_next_handle = 0x10000;
 std::atomic<uint64_t> g_next_thread_id{0x50};
 uint64_t g_heap_size = 0;
+std::atomic<uint64_t> g_vamm_size{0};
 
 std::vector<KThread*> g_mutex_waiters;
 std::vector<KThread*> g_cv_waiters;
@@ -113,6 +114,7 @@ void repin_guest_workers_to_little_cores(int64_t replay_tid) {
 }
 
 uint64_t heap_size() { return g_heap_size; }
+uint64_t vamm_size() { return g_vamm_size.load(std::memory_order_relaxed); }
 
 CPU& current_cpu() { return t_self->ctx; }
 
@@ -527,7 +529,10 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
                 rc = 0xD001;
                 break;
             }
-            if (size > g_heap_size) commit(kHeapBase + g_heap_size, size - g_heap_size);
+            if (size > g_heap_size)
+                commit(kHeapBase + g_heap_size, size - g_heap_size);
+            else if (size < g_heap_size)
+                decommit(kHeapBase + size, g_heap_size - size);
             vm_set(kHeapBase, kHeapMax, kMemInaccessible, 0);
             if (size) vm_set(kHeapBase, size, kMemHeap, 3);
             g_heap_size = size;
@@ -783,11 +788,17 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
         case 0x2C:  // MapPhysicalMemory(addr, size)
             commit(c.x[0], c.x[1]);
             vm_set(c.x[0], c.x[1], kMemHeap, 3);
+            g_vamm_size.fetch_add(c.x[1], std::memory_order_relaxed);
             break;
-        case 0x2D:  // UnmapPhysicalMemory
+        case 0x2D: {  // UnmapPhysicalMemory
             decommit(c.x[0], c.x[1]);
             vm_set(c.x[0], c.x[1], c.x[0] - kAliasBase < kAliasSize ? kMemFree : kMemInaccessible, 0);
+            uint64_t cur = g_vamm_size.load(std::memory_order_relaxed);
+            while (cur > 0 && !g_vamm_size.compare_exchange_weak(cur, cur > c.x[1] ? cur - c.x[1] : 0ull,
+                                                                 std::memory_order_relaxed)) {
+            }
             break;
+        }
         case 0x34:
             rc = svc_wait_for_address(c.x[0], uint32_t(c.x[1]), int32_t(c.x[2]), int64_t(c.x[3]));
             break;

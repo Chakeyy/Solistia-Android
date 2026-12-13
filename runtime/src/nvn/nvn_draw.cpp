@@ -1942,18 +1942,18 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 return skip_draw();
             }
         }
-        // FE3H runs a 5-pass R32F (0xa) <=64x64 auto-exposure luminance chain and Octopath Traveler II runs
-        // EyeAdaptation (0f74e927 16x2 + e5d0c288 1x1 f2e) every frame. Updating once every N frames on Mali
-        // (default 4; always rendered on first use) eliminates redundant passes & GPU barriers on 75% of frames
-        // while keeping smooth eye adaptation.
+        // FE3H runs a 5-pass R32F (0xa) <=64x64 auto-exposure luminance chain every frame.
+        // Updating it once every N frames on Mali (default 4; always rendered on first use) eliminates
+        // redundant passes & GPU barriers on 75% of frames while keeping smooth eye adaptation.
+        // Note: Octopath Traveler II double-buffers its 1x1 EyeAdaptation RT (e5d0c288) on alternating
+        // frames, so skipping the tiny 16x2/1x1 resolve draws on an even cadence starves one half of
+        // the ping-pong pair and causes bright/dark flickering after opening/closing menus. Keep the
+        // 4-frame cadence strictly on Octopath II's heavy compute histogram (60a28e3332c68c4f) instead.
         static const uint64_t mali_exposure_cadence = []() -> uint64_t {
+            if (std::strcmp(game::kInfo.id, "fe3h") != 0) return 1ull;
             if (const char* e = std::getenv("NX_MALI_EXPOSURE_CADENCE")) return uint64_t(std::max(1, std::atoi(e)));
 #if defined(__ANDROID__)
-            if (std::strcmp(game::kInfo.id, "octopath2") == 0) {
-                if (const char* g = std::getenv("GRAPHICS"); g && std::strcmp(g, "high") == 0) return 1ull;
-                return is_low_end_gpu() ? 4ull : 1ull;
-            }
-            return (is_mali() && std::strcmp(game::kInfo.id, "fe3h") == 0) ? 4ull : 1ull;
+            return is_mali() ? 4ull : 1ull;
 #else
             return 1ull;
 #endif
@@ -1962,9 +1962,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             !g_state.depth.depth_test && !g_state.depth.depth_write && !g_state.depth.stencil_test) {
             if (GpuImage* img = image_of(t.colors[0]); img && img->rendered && !clears_pending_image(img) &&
                 (g_frame.load(std::memory_order_relaxed) % mali_exposure_cadence) != 0 &&
-                ((img->nvn_format == 0xa && img->width <= 64 && img->height <= 64) ||
-                 (img->nvn_format == 0x2e && img->width <= 16 && img->height <= 2 &&
-                  (fs->hash == "0f74e92700c4d6a5" || fs->hash == "e5d0c288277f6786")))) {
+                (img->nvn_format == 0xa && img->width <= 64 && img->height <= 64)) {
                 g_exposure_skips++;
                 return skip_draw();
             }
@@ -3570,6 +3568,10 @@ void draw_end_rendering(VkCommandBuffer cb, int reason) {  // and the pending cl
     clears_flush(cb);
 }
 bool pass_open() { return g_rendering; }
+
+void draw_invalidate_compute_state() {
+    g_last_compute_pipeline = VK_NULL_HANDLE;
+}
 // A layout change (and the clear or upload after it) about to be recorded while a pass is open in the same command
 // buffer: Vulkan allows neither inside a render pass instance (VUID-vkCmdPipelineBarrier-None-07889,
 // VUID-vkCmdClearColorImage-renderpass). Textures made or first filled while the draw's descriptor sets are built

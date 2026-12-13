@@ -16,6 +16,9 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
 #if defined(__ANDROID__)
 #include <dlfcn.h>
 #include <signal.h>
@@ -223,6 +226,13 @@ bool read_whole(const std::string& path, std::string& out) {
     int64_t size = plat::ftell64(f);
     out.resize(size > 0 ? size_t(size) : 0);
     bool ok = size >= 0 && plat::read_at(f, 0, out.data(), out.size()) == out.size();
+#if defined(__linux__)
+    static const bool drop_cache = [] {
+        const char* e = std::getenv("NX_NO_FADVISE");
+        return !(e && e[0] == '1');
+    }();
+    if (drop_cache) posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
+#endif
     std::fclose(f);
     return ok;
 }

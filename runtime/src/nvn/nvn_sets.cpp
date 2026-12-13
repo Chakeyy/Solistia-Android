@@ -2499,10 +2499,10 @@ struct LastIndexEntry {
     bool is_cached = false;
     Upload upload{};
 };
-constexpr size_t kIndexCacheSlots = 512;
+constexpr size_t kIndexCacheSlots = 4096;
 static LastIndexEntry s_index_cache[kIndexCacheSlots];
 static uint64_t s_index_valid_words[kIndexCacheSlots / 64] = {};
-static uint32_t s_index_group_mask = 0;
+static uint64_t s_index_group_mask = 0;
 static uint64_t s_index_frame_id = 0;
 static uint64_t s_index_evict_epoch = 0;
 static const uint8_t* s_index_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
@@ -2520,9 +2520,9 @@ void index_cache_invalidate(const uint8_t* p, uint64_t size) {
     if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p_end) - 1) >> 16) &&
         !(s_index_page_bloom & index_bloom_bit(p)))
         return;
-    uint32_t gm = s_index_group_mask;
+    uint64_t gm = s_index_group_mask;
     while (gm) {
-        const size_t w = uint32_t(__builtin_ctz(gm));
+        const size_t w = uint32_t(__builtin_ctzll(gm));
         gm &= gm - 1;
         uint64_t m = s_index_valid_words[w];
         while (m) {
@@ -2537,7 +2537,7 @@ void index_cache_invalidate(const uint8_t* p, uint64_t size) {
                 s_index_valid_words[w] &= ~(1ull << bit);
             }
         }
-        if (!s_index_valid_words[w]) s_index_group_mask &= ~(1u << w);
+        if (!s_index_valid_words[w]) s_index_group_mask &= ~(1ull << w);
     }
 }
 
@@ -2650,7 +2650,7 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
     s_index_cache[put_idx] = {p, c.a[0], bytes, c.mask, cur_gen, cur_frame_id, cur_evict_epoch, cached_buf, in.index};
     const size_t w = put_idx >> 6;
     s_index_valid_words[w] |= 1ull << (put_idx & 63);
-    s_index_group_mask |= 1u << w;
+    s_index_group_mask |= 1ull << w;
     if (p < s_index_lo) s_index_lo = p;
     if (p + bytes > s_index_hi) s_index_hi = p + bytes;
     if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p + bytes) - 1) >> 16))
@@ -2724,7 +2724,7 @@ void sets_begin_submit() {
     s_const_data_cache[0].gen = s_const_data_cache[1].gen = 0;
     uint64_t mark = t_replay_mark, epoch = current_epoch();
     if (!mark || mark != g_handle_mark || epoch != g_handle_epoch) {
-        if (handles_sync_to_mark(mark, epoch)) std::memset(s_last_resolved, 0, sizeof s_last_resolved);
+        handles_sync_to_mark(mark, epoch);
     }
     sets_invalidate_bound();
     static uint64_t s_last_vf_serial = 0;

@@ -276,7 +276,8 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 signal_event_replay(c.a[0], uint32_t(c.i[0]), c.n);
                 break;
             case Cmd::FenceSync:
-                signal_video_sync(c.a[0]);
+                // Armed at QueueSubmitCommands (Sync::seq) and signaled once the submit finishes replaying,
+                // so a reused NVNsync* never has its newer seq clobbered mid-replay.
                 break;
             default: {
                 const bool hinted = (c.op == Cmd::DrawArrays || c.op == Cmd::DrawElements) && !pass_open_on(st) &&

@@ -43,6 +43,7 @@ bool commit(uint64_t addr, uint64_t size) {
 }
 
 void decommit(uint64_t addr, uint64_t size) { VirtualFree(reinterpret_cast<void*>(addr), size, MEM_DECOMMIT); }
+void release_pages(uint64_t, uint64_t) {}
 
 // ---- threads and time -----------------------------------------------------------------------------------------
 
@@ -236,6 +237,7 @@ void window_size(uint32_t& w, uint32_t& h) {
 }
 
 void screen_size(uint32_t& w, uint32_t& h) { window_size(w, h); }
+float screen_smallest_width_dp() { return 392.0f; }
 
 // ---- input: XInput pad 0 + keyboard ---------------------------------------------------------------------------
 

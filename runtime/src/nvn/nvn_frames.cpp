@@ -1244,12 +1244,50 @@ std::shared_ptr<GpuImage> take_free_image(const GpuImage& proto) {
     forget_image_views(*img, true);
     img->audit_hash = img->audit_frame = 0;
     img->upload_sample_hash = img->upload_storage_size = img->last_memory = img->live_memory = 0;
+    img->live_nvn_format = 0;
     img->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     img->rendered = img->uploaded = img->texels = img->retired = false;
+    img->alpha_opaque = 0;
     img->clean_cleared = img->sampled_after_clear = false;
     img->clean_aspect = 0;
     img->rendered_at = 0;
     return img;
+}
+
+uint64_t drain_free_images(uint64_t target_bytes) {
+    std::vector<std::shared_ptr<GpuImage>> drop;
+    uint64_t freed = 0;
+    {
+        std::lock_guard lk(g_grave_lock);
+        for (auto it = g_free_images.begin(); it != g_free_images.end() && freed < target_bytes;) {
+            auto& vec = it->second;
+            while (!vec.empty() && freed < target_bytes) {
+                auto img = std::move(vec.back());
+                vec.pop_back();
+                if (g_free_image_count > 0) g_free_image_count--;
+                img->in_free_pool = false;
+                freed += img->alloc_bytes;
+                drop.push_back(std::move(img));
+            }
+            if (vec.empty()) it = g_free_images.erase(it);
+            else ++it;
+        }
+    }
+    for (auto& img : drop) {
+        if (!img || !img->image || img.use_count() > 1) continue;
+        forget_image_views(*img, false);
+        if (img->view) p_vkDestroyImageView(vk_device(), img->view, nullptr);
+        p_vkDestroyImage(vk_device(), img->image, nullptr);
+        if (img->memory) {
+            p_vkFreeMemory(vk_device(), img->memory, nullptr);
+            if (img->alloc_bytes) {
+                image_vram_account(-int64_t(img->alloc_bytes), -1);
+                img->alloc_bytes = 0;
+            }
+        }
+        img->image = VK_NULL_HANDLE, img->memory = VK_NULL_HANDLE, img->view = VK_NULL_HANDLE;
+    }
+    return freed;
 }
 
 // Images of destroyed textures are freed once no submit can use them: the one being recorded now included (a replay

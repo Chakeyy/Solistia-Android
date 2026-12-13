@@ -22,6 +22,7 @@ constexpr bool kDiagnostics = true;
 bool reserve(uint64_t addr, uint64_t size);  // exactly at addr, no access
 bool commit(uint64_t addr, uint64_t size);   // read/write
 void decommit(uint64_t addr, uint64_t size);
+void release_pages(uint64_t addr, uint64_t size);  // drop physical/swap backing while keeping read/write access
 
 // ---- threads and time ----
 using ThreadFn = void (*)(void*);
@@ -75,6 +76,8 @@ uint64_t window_generation();  // changes when the OS replaced the window (Andro
 bool window_minimized();     // no surface to draw to (minimized / app in background)
 void window_size(uint32_t& w, uint32_t& h);  // client size in pixels
 void screen_size(uint32_t& w, uint32_t& h);  // the display's own size, landscape (Android; the window on PC)
+// Physical shortest-edge screen width in Android dp (e.g. ~392 on a 6.67" phone, 600..800 on tablets).
+float screen_smallest_width_dp();
 // The render scale to use when the player sets none: 1 on fast GPUs, less on slower ones (Android).
 float default_render_scale();
 
@@ -159,10 +162,12 @@ struct AudioDiagnostics {
 };
 #if defined(__ANDROID__)
 AudioDiagnostics audio_diagnostics();
+void purge_heap();
 bool show_keyboard(const std::u16string& title, const std::u16string& hint, const std::u16string& initial,
                    uint32_t max_len, std::u16string& out_text);
 #else
 inline AudioDiagnostics audio_diagnostics() { return {}; }
+inline void purge_heap() {}
 inline bool show_keyboard(const std::u16string&, const std::u16string&, const std::u16string&, uint32_t,
                           std::u16string&) {
     return false;

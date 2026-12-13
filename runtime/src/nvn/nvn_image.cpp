@@ -7,6 +7,7 @@
 #include <memory>
 #include <shared_mutex>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include <nx/game.h>
@@ -31,11 +32,40 @@ bool check(VkResult r, const char* what) {  // as nvn_vk.cpp's
 // NVIDIA's driver divided by zero on one (WINDOWS-PLAN.md). Usages the device refuses (storage, attachment) are
 // dropped first; a format it cannot make at all is logged once and the texture gets no image (the dummy).
 bool image_supported(VkImageCreateInfo& ci, uint32_t nvn_format) {
+    struct ImgFmtKey {
+        VkFormat fmt;
+        VkImageType type;
+        VkImageTiling tiling;
+        VkImageUsageFlags usage;
+        VkImageCreateFlags flags;
+        bool operator==(const ImgFmtKey& o) const {
+            return fmt == o.fmt && type == o.type && tiling == o.tiling && usage == o.usage && flags == o.flags;
+        }
+    };
+    struct ImgFmtHash {
+        size_t operator()(const ImgFmtKey& k) const {
+            uint64_t h = uint64_t(k.fmt) * 0x9E3779B97F4A7C15ull ^ (uint64_t(k.type) << 16) ^
+                         (uint64_t(k.tiling) << 20) ^ (uint64_t(k.usage) << 24) ^ (uint64_t(k.flags) << 40);
+            return size_t(h ^ (h >> 33));
+        }
+    };
+    struct ImgFmtVal {
+        bool ok = false;
+        VkImageFormatProperties props{};
+    };
+    static std::unordered_map<ImgFmtKey, ImgFmtVal, ImgFmtHash> s_img_fmt_cache;
     auto ok = [&] {
-        VkImageFormatProperties p{};
-        return p_vkGetPhysicalDeviceImageFormatProperties(vk_physical(), ci.format, ci.imageType, ci.tiling, ci.usage,
-                                                          ci.flags, &p) == VK_SUCCESS &&
-               ci.mipLevels <= p.maxMipLevels && ci.arrayLayers <= p.maxArrayLayers &&
+        const ImgFmtKey key{ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags};
+        auto it = s_img_fmt_cache.find(key);
+        if (it == s_img_fmt_cache.end()) {
+            ImgFmtVal v{};
+            v.ok = (p_vkGetPhysicalDeviceImageFormatProperties(vk_physical(), ci.format, ci.imageType, ci.tiling,
+                                                               ci.usage, ci.flags, &v.props) == VK_SUCCESS);
+            it = s_img_fmt_cache.emplace(key, v).first;
+        }
+        if (!it->second.ok) return false;
+        const VkImageFormatProperties& p = it->second.props;
+        return ci.mipLevels <= p.maxMipLevels && ci.arrayLayers <= p.maxArrayLayers &&
                ci.extent.width <= p.maxExtent.width && ci.extent.height <= p.maxExtent.height &&
                ci.extent.depth <= p.maxExtent.depth;
     };
@@ -222,13 +252,15 @@ GpuImage* image_of(uint64_t guest) {
     // An R8 image widened for alpha-from-red keeps its own.
     static const bool old_rule = std::getenv("NX_SHARE_NO_POOL_SWIZZLE") != nullptr;  // bisecting
     bool widened = t->format == 0x1 && t->pool_swizzle == 0x02010101u;
-    if (share && t->memory && (old_rule ? t->pool_swizzle == 0 : !widened))
-        if (auto it = g_live_images.find(key); it != g_live_images.end())
-            if (auto shared = it->second.lock(); shared && shared->image && shared->live_memory == t->memory &&
-                                                 !shared->alpha_from_r && !shared->evicted &&
-                                                 !(shared->rendered && shared->retired) &&
-                                                 !((shared->texels || bc_host_decode(shared->nvn_format)) &&
-                                                   (shared->retired || shared->in_free_pool))) {
+    const bool tex_retired = t->retired.load(std::memory_order_acquire);
+    if (!tex_retired && share && t->memory && (old_rule ? t->pool_swizzle == 0 : !widened)) {
+        if (auto it = g_live_images.find(key); it != g_live_images.end()) {
+            auto shared = it->second.lock();
+            if (shared && shared->image && shared->live_memory == t->memory && shared->live_nvn_format == t->format &&
+                !shared->alpha_from_r && !shared->evicted &&
+                !(shared->rendered && shared->retired) &&
+                !((shared->texels || bc_host_decode(shared->nvn_format)) &&
+                  (shared->retired || shared->in_free_pool))) {
                 if (shared->in_free_pool) claim_free_image(shared);
                 static uint64_t shares = 0;
                 if (++shares % 1000 == 1) log("nvn/vk: %llu textures shared an image with another", (unsigned long long)shares);
@@ -247,12 +279,23 @@ GpuImage* image_of(uint64_t guest) {
                                            shared->upload_sample_hash != 0 &&
                                            shared->upload_sample_hash ==
                                                tex_sample_hash(reinterpret_cast<const uint8_t*>(t->memory), t->storage_size);
-                    if (!unchanged) t->mark_dirty(0, UINT64_MAX);
+                    if (!unchanged) {
+                        shared->alpha_opaque = 0;
+                        t->mark_dirty(0, UINT64_MAX);
+                    }
                 }
                 return shared.get();
             }
-    if ((t->image = reuse_image(*t))) {
+            if (!shared || shared->evicted || shared->live_memory != t->memory ||
+                shared->live_nvn_format != t->format) {
+                g_live_images.erase(it);
+            }
+        }
+    }
+    if (!tex_retired && (t->image = reuse_image(*t))) {
         t->image->live_memory = t->memory;
+        t->image->live_nvn_format = t->format;
+        if (t->memory) g_live_images[key] = t->image;
         return t->image.get();
     }
     auto img = std::make_shared<GpuImage>();
@@ -469,8 +512,17 @@ GpuImage* image_of(uint64_t guest) {
     ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (!compressed) ci.usage |= aspect ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     {
-        VkFormatProperties fp{};
-        p_vkGetPhysicalDeviceFormatProperties(vk_physical(), ci.format, &fp);
+        static std::unordered_map<uint32_t, VkFormatFeatureFlags> s_fmt_opt_features;
+        auto fp_it = s_fmt_opt_features.find(uint32_t(ci.format));
+        VkFormatFeatureFlags opt_features = 0;
+        if (fp_it != s_fmt_opt_features.end()) {
+            opt_features = fp_it->second;
+        } else {
+            VkFormatProperties fp{};
+            p_vkGetPhysicalDeviceFormatProperties(vk_physical(), ci.format, &fp);
+            opt_features = fp.optimalTilingFeatures;
+            s_fmt_opt_features.emplace(uint32_t(ci.format), opt_features);
+        }
         // NX_IMAGE_STORAGE=0: no colour image can be a storage image. STORAGE usage turns Adreno's framebuffer
         // compression (UBWC) off for the image, and some games never bind one (P5R: "storage image 0" in the pool
         // peaks; games/p5r/game.cpp makes it its default). A storage view of such an image gets the dummy (logged).
@@ -478,7 +530,7 @@ GpuImage* image_of(uint64_t guest) {
             const char* e = std::getenv("NX_IMAGE_STORAGE");
             return e && e[0] == '0';
         }();
-        img->storage = !no_storage && !compressed && !aspect && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+        img->storage = !no_storage && !compressed && !aspect && (opt_features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
         if (img->storage) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
     if (auto pooled = take_free_image(*img)) {
@@ -497,8 +549,10 @@ GpuImage* image_of(uint64_t guest) {
                                                    VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
         pooled->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
         pooled->live_memory = t->memory;
+        pooled->live_nvn_format = t->format;
+        if (tex_retired) pooled->retired = true;
         t->image = pooled;
-        if (t->memory) g_live_images[key] = pooled;
+        if (t->memory && !tex_retired) g_live_images[key] = pooled;
         return pooled.get();
     }
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -535,8 +589,10 @@ GpuImage* image_of(uint64_t guest) {
             (unsigned long long)created, (unsigned long long)guest, (unsigned long long)t->memory,
             img->width, img->height, img->layers, img->levels, t->target, t->format, int(img->format));
     img->live_memory = t->memory;
+    img->live_nvn_format = t->format;
+    if (tex_retired) img->retired = true;
     t->image = img;
-    if (t->memory) g_live_images[key] = img;
+    if (t->memory && !tex_retired) g_live_images[key] = img;
     return img.get();
 }
 
@@ -594,7 +650,8 @@ void trim_idle_images() {
     const uint64_t c = ++calls;
     auto prune_live_map = [] {
         for (auto it = g_live_images.begin(); it != g_live_images.end();) {
-            if (it->second.expired())
+            auto s = it->second.lock();
+            if (!s || s->evicted || s->live_memory != it->first.memory || s->live_nvn_format != it->first.format)
                 it = g_live_images.erase(it);
             else
                 ++it;
@@ -605,36 +662,69 @@ void trim_idle_images() {
     const int64_t cur = g_image_vram_bytes.load(std::memory_order_relaxed);
     if (cur <= int64_t(budget)) return;
 
+    uint64_t target_free = uint64_t(cur) - (budget * 7 / 8);
+    const uint64_t drained = drain_free_images(target_free);
+    if (drained >= target_free) return;
+    target_free -= drained;
+
     const uint64_t now = plat::monotonic_ns();
-    constexpr uint64_t kIdleNs = 15'000'000'000ull;  // 15 s unsampled
-    const uint64_t target_free = uint64_t(cur) - (budget * 7 / 8);
+    static uint64_t next_scan_ns = 0;
+    static int64_t last_empty_vram = 0;
+    if (now < next_scan_ns && cur < last_empty_vram + int64_t(32ull << 20)) return;
+    constexpr uint64_t kIdleNs = 20'000'000'000ull;  // 20 s unsampled across all guest + snapshot owners
 
     std::vector<std::shared_ptr<GpuImage>> to_retire;
     uint64_t freed = 0;
     {
         std::shared_lock lk(objects_lock());
+        // Group live non-rendered textures by GpuImage*: under NX_POOL_SNAPSHOT=1, each sampled texture
+        // has both a guest Texture and a pool snapshot Texture sharing one std::shared_ptr<GpuImage>
+        // (use_count() == 2). Evict only when every live reference is accounted for inside objects().
+        struct ImgGroup {
+            uint64_t last = 0;
+            long use_cnt = 0;
+            bool eligible = true;
+            std::vector<Texture*> owners;
+        };
+        std::unordered_map<GpuImage*, ImgGroup> groups;
+        groups.reserve(2048);
+        for (auto& [guest, up] : objects()) {
+            Texture* t = dynamic_cast<Texture*>(up.get());
+            if (!t || !t->image) continue;
+            GpuImage* raw = t->image.get();
+            ImgGroup& g = groups[raw];
+            if (g.owners.empty()) {
+                g.use_cnt = t->image.use_count();
+                g.last = raw->created_ns;
+            }
+            g.owners.push_back(t);
+            const uint64_t ts = t->last_sampled.load(std::memory_order_relaxed);
+            if (ts > g.last) g.last = ts;
+            if (t->is_window || !t->memory || !t->storage_size ||
+                raw->rendered || raw->texels || !raw->uploaded || raw->in_free_pool || raw->evicted || raw->retired ||
+                raw->alloc_bytes < (16ull << 10)) {
+                g.eligible = false;
+            }
+        }
         struct Cand {
             uint64_t last;
-            Texture* t;
+            ImgGroup* g;
         };
         std::vector<Cand> cands;
         cands.reserve(256);
-        for (auto& [guest, up] : objects()) {
-            Texture* t = dynamic_cast<Texture*>(up.get());
-            if (!t || !t->image || t->is_window || !t->memory || !t->storage_size) continue;
-            const auto& img = t->image;
-            if (img->rendered || img->texels || !img->uploaded || img->in_free_pool || img->evicted || img->retired)
-                continue;
-            if (img->alloc_bytes < (64ull << 10) || img.use_count() != 1) continue;
-            uint64_t last = std::max(t->last_sampled.load(std::memory_order_relaxed), img->created_ns);
-            if (now <= last || now - last < kIdleNs) continue;
-            cands.push_back({last, t});
+        for (auto& [raw, g] : groups) {
+            if (!g.eligible) continue;
+            if (long(g.owners.size()) != g.use_cnt) continue;
+            if (now <= g.last || now - g.last < kIdleNs) continue;
+            cands.push_back({g.last, &g});
         }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.last < b.last; });
         constexpr size_t kMaxEvictPerPass = 64;
         for (const Cand& cand : cands) {
             if (freed >= target_free || to_retire.size() >= kMaxEvictPerPass) break;
-            std::shared_ptr<GpuImage> dead = std::move(cand.t->image);
+            std::shared_ptr<GpuImage> dead = std::move(cand.g->owners[0]->image);
+            for (size_t k = 1; k < cand.g->owners.size(); k++) cand.g->owners[k]->image.reset();
+            if (!dead) continue;
             dead->retired = true;
             dead->evicted = true;
             freed += dead->alloc_bytes;
@@ -647,6 +737,10 @@ void trim_idle_images() {
         g_image_vram_evicted.fetch_add(n, std::memory_order_relaxed);
         g_image_vram_evicted_bytes.fetch_add(freed, std::memory_order_relaxed);
         prune_live_map();
+        plat::purge_heap();
+    } else {
+        next_scan_ns = now + 10'000'000'000ull;
+        last_empty_vram = cur;
     }
 }
 

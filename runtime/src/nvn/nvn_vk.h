@@ -16,6 +16,7 @@ struct GpuImage {
     // checked. On the image, so textures that share it (same memory) are compared with what it holds.
     uint64_t audit_hash = 0, audit_frame = 0;
     uint64_t upload_sample_hash = 0, upload_storage_size = 0, last_memory = 0, live_memory = 0;
+    uint32_t live_nvn_format = 0;
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;  // every level and layer
@@ -195,6 +196,27 @@ struct Upload {
     uint64_t offset = 0;
     uint8_t* ptr = nullptr;
 };
+// nvn_bc_gpu.cpp: GPU compute BC1/BC1a/BC3/BC7 -> native ASTC 4x4 & BC6H decoder (NX_GPU_BC_ASTC=0 / NX_GPU_BC7=0 CPU fallback).
+struct BcGpuLevel {
+    uint32_t src_block_offset = 0;  // offset in source blocks from Upload::offset
+    uint32_t width = 0;             // source block grid width in texels
+    uint32_t height = 0;            // source block grid height in texels
+    uint32_t slices = 1;            // layerCount (2D/array/cube) or depth (3D)
+    uint32_t mip_level = 0;
+    uint32_t base_layer = 0;
+    uint32_t dst_x = 0;
+    uint32_t dst_y = 0;
+    uint32_t dst_z = 0;
+    uint32_t copy_width = 0;        // 0 = use width
+    uint32_t copy_height = 0;       // 0 = use height
+    bool is_3d = false;
+};
+uint32_t bc_gpu_src_block_bytes(uint32_t nvn_format);
+bool bc_gpu_can_decode(uint32_t nvn_format);
+bool bc_gpu_blocks_all_opaque(uint32_t nvn_format, const uint8_t* blocks, uint64_t block_count);
+bool bc_gpu_decode_levels(VkCommandBuffer cb, uint32_t nvn_format, GpuImage& img, const Upload& src,
+                          uint64_t total_raw_bytes, const BcGpuLevel* levels, uint32_t level_count);
+void draw_invalidate_compute_state();
 // What it is bound as, and GPU copies within it and dispatch arguments read from it (nvn_written.cpp).
 constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
@@ -228,6 +250,7 @@ void trim_idle_images();
 void image_vram_account(int64_t delta_bytes, int64_t delta_count);
 void image_vram_log();
 bool descriptor_layout_counts(VkDescriptorSetLayout layout, uint32_t (&by_type)[16]);  // descriptors of a layout, by VkDescriptorType (nvn_pipeline.cpp)
+void register_descriptor_layout_counts(VkDescriptorSetLayout layout, VkDescriptorType type, uint32_t count);
 
 // A lost device or a submit running past 2 s: the process ends at once (docs/nvn/DEBUG.md #22).
 void note_gpu_op(const char* kind, const char* vs, const char* fs, uint32_t w, uint32_t h, uint32_t count);
@@ -310,6 +333,7 @@ void free_retired_images(uint64_t completed);
 std::shared_ptr<GpuImage> reuse_image(const Texture& t);  // images of textures destroyed before submit `completed` + 1
 std::shared_ptr<GpuImage> take_free_image(const GpuImage& proto);
 bool claim_free_image(const std::shared_ptr<GpuImage>& img);
+uint64_t drain_free_images(uint64_t target_bytes);
 uint64_t tex_sample_hash(const uint8_t* p, uint64_t size);
 
 // nvn_debug.cpp: NX_DUMP_FRAMES, the presented texture read back (recorded into the present's command buffer, written
@@ -471,6 +495,7 @@ bool janitor_on();
 void janitor_run(std::function<void()> job);
 void janitor_wait(const std::atomic<bool>& done);
 bool gpu_busy_on();
+int64_t gpu_busy_last_frame_ns();
 void gpu_busy_part_begin(uint32_t slot, uint32_t part, VkCommandBuffer cb);
 void gpu_busy_part_end(uint32_t slot, uint32_t part, VkCommandBuffer cb);
 void gpu_busy_pass_begin(VkCommandBuffer cb, uint64_t pass_key);

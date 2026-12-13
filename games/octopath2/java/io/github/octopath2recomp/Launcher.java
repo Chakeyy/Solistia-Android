@@ -278,11 +278,15 @@ public class Launcher extends Activity {
     }
 
     boolean hasAccess() {
-        if (Build.VERSION.SDK_INT < 30) {
-            return checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                return Api30Helper.isExternalStorageManager();
+            } catch (LinkageError | RuntimeException ignored) {
+                // Fall back to legacy storage permission on Android 10 ROMs spoofing SDK_INT.
+            }
         }
-        return Api30Helper.isExternalStorageManager();
+        return checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
     }
 
     // ---- GPU detection for live Auto effect readouts (mirrors runtime r36 is_low_end_gpu) ----
@@ -932,11 +936,11 @@ public class Launcher extends Activity {
         // PERFORMANCE -> Sub 0: Speed
         options.add(new Option(TAB_PERFORMANCE, 0, "NX_FPS_CAP",
                 "Límite de FPS", "Frame Rate Limit",
-                "30 es el original; 40 se siente muy fluido en pantallas de 120 Hz",
-                "30 is original; 40 feels smooth on 120 Hz screens",
-                new String[] {"30", "40", "45", "50", "60"},
-                new String[] {"30", "40", "45", "50", "60"},
-                new String[] {"30", "40", "45", "50", "60"},
+                "30 es el original; MAX quita el límite del host (el juego base sigue su ritmo)",
+                "30 is original; MAX removes the host cap (base game keeps its own pacing)",
+                new String[] {"30", "40", "45", "50", "60", "0"},
+                new String[] {"30", "40", "45", "50", "60", "MÁX"},
+                new String[] {"30", "40", "45", "50", "60", "MAX"},
                 0, false, false));
         options.add(new Option(TAB_PERFORMANCE, 0, "GRAPHICS",
                 "Nivel gráfico", "Graphics Preset",
@@ -2833,7 +2837,8 @@ public class Launcher extends Activity {
             specRes.setValue(resOpt.values[resOpt.pick].toUpperCase(Locale.ROOT), true);
         }
         if (specFps != null && fpsOpt != null) {
-            specFps.setValue(fpsOpt.values[fpsOpt.pick], false);
+            String fv = fpsOpt.values[fpsOpt.pick];
+            specFps.setValue("0".equals(fv) ? t("MÁX", "MAX") : fv, "0".equals(fv));
         }
         if (specGfx != null && gfxOpt != null) {
             specGfx.setValue(t(gfxOpt.labelsEs[gfxOpt.pick], gfxOpt.labelsEn[gfxOpt.pick]), false);
@@ -3066,19 +3071,24 @@ public class Launcher extends Activity {
     }
 
     void askAccess() {
-        if (Build.VERSION.SDK_INT < 30) {
-            requestPermissions(new String[] {
-                    android.Manifest.permission.READ_EXTERNAL_STORAGE,
-                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE
-            }, 100);
-            return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                Api30Helper.isExternalStorageManager();
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                } catch (Exception e) {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                }
+                return;
+            } catch (LinkageError | RuntimeException ignored) {
+                // Fall back to legacy runtime storage permission request.
+            }
         }
-        try {
-            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                    Uri.parse("package:" + getPackageName())));
-        } catch (Exception e) {
-            startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-        }
+        requestPermissions(new String[] {
+                android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+        }, 100);
     }
 
     // ---- config.txt persistence ----

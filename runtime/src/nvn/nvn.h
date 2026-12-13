@@ -251,6 +251,7 @@ struct Texture : Object {
     bool watched = false;  // large ones: a write watch instead of the hash (write_watch.cpp)
     bool unsupported = false;  // GPU cannot allocate this image: bind dummy without retry or pass breaks
     bool is_window = false;    // attached to an NVNwindow (keep full resolution under NX_LOW_3D)
+    std::atomic<bool> retired{false};  // finalized or replaced on guest thread (even before image_of ran on replay)
     std::shared_ptr<GpuImage> image;  // made on first use by the GPU
     std::atomic<uint64_t> last_sampled{0};  // host ns of the last draw that sampled it (kept textures, nvn_objects.cpp)
     uint64_t snapshot_key = 0;  // shared kSnapshot key in objects() for this Texture incarnation (under objects_lock)

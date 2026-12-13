@@ -314,6 +314,11 @@ bool descriptor_layout_counts(VkDescriptorSetLayout layout, uint32_t (&out)[16])
     return true;
 }
 
+void register_descriptor_layout_counts(VkDescriptorSetLayout layout, VkDescriptorType type, uint32_t count) {
+    if (!layout || uint32_t(type) >= 16u) return;
+    layout_counts()[layout][uint32_t(type)] += count;
+}
+
 // ---- layouts ----------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -518,7 +523,9 @@ VkPipeline compile(PipeBuild& b) {
     static std::mutex s_mali_compile_mtx;
     std::unique_lock<std::mutex> mali_lk(s_mali_compile_mtx, std::defer_lock);
     if (is_mali() || is_powervr()) mali_lk.lock();
-    if (b.cache != VK_NULL_HANDLE && t_worker && p_vkCreatePipelineCache && p_vkMergePipelineCaches) {
+    // On Mali, s_mali_compile_mtx already serializes all compiles: compile directly into b.cache instead of
+    // cloning the multi-MB pipeline cache into a second t_local_cache and merging back hundreds of times at boot.
+    if (b.cache != VK_NULL_HANDLE && t_worker && !is_mali() && p_vkCreatePipelineCache && p_vkMergePipelineCaches) {
         thread_local VkDevice t_local_dev = VK_NULL_HANDLE;
         thread_local VkPipelineCache t_local_cache = VK_NULL_HANDLE;
         thread_local VkPipelineCache t_seeded_cache = VK_NULL_HANDLE;
@@ -618,10 +625,10 @@ Pool& pool() {
             std::thread([pl] {
                 t_worker = true;
                 plat::set_thread_name("pipe-worker");
-                // When serialized to 1 worker (Mali), let the OS schedule on big cores so scene-entry
-                // pipeline bursts compile ~3x faster instead of stalling on a single LITTLE core.
-                if (pl->threads > 1) plat::pin_current_thread_to_little_cores("pipe-worker");
-                plat::set_thread_priority(0);
+                // Pin Mali's serialized background pipeline worker to LITTLE cores at nice +2 so boot prewarm
+                // never steals a big A76 core from audio, UE4 GameThread, or replay.
+                if (pl->threads > 1 || is_mali()) plat::pin_current_thread_to_little_cores("pipe-worker");
+                plat::set_thread_priority(is_mali() ? 2 : 0);
                 for (;;) {
                     std::shared_ptr<PipeTask> t;
                     {
@@ -920,7 +927,15 @@ void pipeline_warm_step() {
             }
         }
     }
-    if (!remaining) return;
+    static bool prewarm_purged = false;
+    static size_t prewarm_queued_total = 0;
+    if (!remaining) {
+        if (!prewarm_purged && g_prewarm_inflight == 0 && prewarm_queued_total > 0) {
+            prewarm_purged = true;
+            plat::purge_heap();
+        }
+        return;
+    }
     static const bool canon_off = std::getenv("NX_PIPE_CANON") && std::getenv("NX_PIPE_CANON")[0] == '0';
     const uint64_t epoch = shader_epoch();
     if (epoch != last_shader_epoch) {
@@ -928,9 +943,11 @@ void pipeline_warm_step() {
         scan_budget = recs.size();
     }
     const bool fast_scan = scan_budget > 0;
-    const size_t limit = fast_scan ? std::min<size_t>(scan_budget, 256) : std::min<size_t>(recs.size(), 64);
-    const size_t max_inflight = fast_scan ? 16 : 8;
-    const uint64_t kBudgetNs = fast_scan ? 1'500'000 : 750'000;
+    const bool mali_pace = is_mali();
+    const size_t limit = mali_pace ? std::min<size_t>(recs.size(), 64)
+                                   : (fast_scan ? std::min<size_t>(scan_budget, 256) : std::min<size_t>(recs.size(), 64));
+    const size_t max_inflight = mali_pace ? 6 : (fast_scan ? 16 : 8);
+    const uint64_t kBudgetNs = mali_pace ? 800'000 : (fast_scan ? 1'500'000 : 750'000);
     const uint64_t t0 = plat::monotonic_ns();
     for (size_t scanned = 0; scanned < limit && g_prewarm_inflight < max_inflight && remaining > 0; scanned++) {
         if ((!done[cursor] || (scanned & 63) == 63) && plat::monotonic_ns() - t0 > kBudgetNs) break;
@@ -955,6 +972,7 @@ void pipeline_warm_step() {
         g_inflight.emplace(ck, t);
         enqueue(t);
         g_prewarm_inflight++;
+        if ((++prewarm_queued_total & 63u) == 0u) plat::purge_heap();
         note_pipeline_prewarmed();
     }
     // Count the ones that finished (adopt_finished erased them from g_inflight): recompute the in-flight count.

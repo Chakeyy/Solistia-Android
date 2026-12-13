@@ -28,10 +28,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -113,6 +115,8 @@ struct FdStorage : Storage {
     }
     void read(uint64_t off, void* dst, size_t n) override {
         if (off + n > size) fail("%s: read past the end (offset %llu)", name.c_str(), (unsigned long long)off);
+        const uint64_t orig_off = off;
+        const size_t orig_n = n;
         uint8_t* p = static_cast<uint8_t*>(dst);
         while (n) {
             ssize_t r = pread(fd, p, n, off_t(off));
@@ -120,6 +124,20 @@ struct FdStorage : Storage {
             if (r <= 0) fail("%s: read error at %llu (%s)", name.c_str(), (unsigned long long)off, r < 0 ? strerror(errno) : "end of file");
             p += r, off += uint64_t(r), n -= size_t(r);
         }
+#if defined(__linux__)
+        static const bool drop_cache = [] {
+            const char* e = std::getenv("NX_NO_FADVISE");
+            return !(e && e[0] == '1');
+        }();
+        // Only trim large bulk streaming reads (>= 256 KiB) over their exact byte range so sequential
+        // 64 KiB UE4 .pak reads and kernel readahead windows stay hot without flash re-read stalls.
+        if (drop_cache && orig_n >= (256u << 10)) {
+            const off_t page_sz = 4096;
+            const off_t start = (off_t(orig_off) + page_sz - 1) & ~(page_sz - 1);
+            const off_t end = off_t(orig_off + orig_n) & ~(page_sz - 1);
+            if (end > start) posix_fadvise(fd, start, end - start, POSIX_FADV_DONTNEED);
+        }
+#endif
     }
 };
 

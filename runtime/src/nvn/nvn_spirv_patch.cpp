@@ -2844,13 +2844,21 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
                 s->hash.c_str());
     }
     static const bool mali_opt = [] {
-        const char* e = std::getenv("NX_MALI_SPIRV_OPT");
-        return e && e[0] == '1';
+        if (const char* e = std::getenv("NX_MALI_SPIRV_OPT")) return e[0] == '1';
+#if defined(__ANDROID__)
+        return is_mali() && std::strcmp(game::kInfo.id, "octopath2") == 0;
+#else
+        return false;
+#endif
     }();
     if (mali_opt && optimize_spirv_mali(code, next)) code.swap(next);
     static const bool early_tests_on = [] {
-        const char* e = std::getenv("NX_MALI_EARLY_TESTS");
-        return e && e[0] == '1';
+        if (const char* e = std::getenv("NX_MALI_EARLY_TESTS")) return e[0] == '1';
+#if defined(__ANDROID__)
+        return is_mali() && std::strcmp(game::kInfo.id, "octopath2") == 0;
+#else
+        return false;
+#endif
     }();
     if (early_tests_on && s->stage == ShaderStage::Fragment && inject_early_fragment_tests_mali(code, next)) {
         code.swap(next);
@@ -2862,8 +2870,12 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         return e && e[0] == '1';
     }();
     static const bool mali_fp16_postfx = [] {
-        const char* e = std::getenv("NX_MALI_FP16_POSTFX");
-        return e && e[0] == '1';
+        if (const char* e = std::getenv("NX_MALI_FP16_POSTFX")) return e[0] == '1';
+#if defined(__ANDROID__)
+        return is_mali() && std::strcmp(game::kInfo.id, "octopath2") == 0;
+#else
+        return false;
+#endif
     }();
     static const bool mali_fp16_all = [] {
         const char* e = std::getenv("NX_MALI_FP16");

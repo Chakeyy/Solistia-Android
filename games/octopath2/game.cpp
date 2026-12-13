@@ -27,7 +27,7 @@ const game::Info game::kInfo = {
     "65619A04B8A04B10" /* Base 1.0.0 */
 };
 
-static constexpr const char* kPerfBuildTag = "v0.1.0-beta";
+static constexpr const char* kPerfBuildTag = "v0.2.0-beta";
 
 namespace {
 
@@ -69,25 +69,85 @@ void game::after_init() {
 #else
     setenv("NX_GAME_LANGUAGES", "en-us ja fr de it es ko zh-hans zh-hant", 0);
 #endif
+    // Inject lean UE4 streaming/GC settings on Android to keep VAMM/anon RAM below lmkd kill thresholds
+    // (DefaultScalability.ini asks for 800..3000 MB PoolSize), and unlock UE4's hardcoded 30 fps Switch
+    // DeviceProfile when NX_FPS_CAP is 0 (MAX) or > 30 so host pace_present() handles exact pacing.
+    std::string cap_str;
+    if (const char* e = std::getenv("NX_FPS_CAP"); e && *e) cap_str = e;
+    else cap_str = plat::setting("NX_FPS_CAP");
+    const bool has_cap = !cap_str.empty();
+    const int fps_cap = has_cap ? std::atoi(cap_str.c_str()) : 30;
+    const bool unlock_fps = has_cap && (fps_cap == 0 || fps_cap > 30);
+
+    const char* gfx_env = std::getenv("GRAPHICS");
+    const bool high_gfx = gfx_env && std::strcmp(gfx_env, "high") == 0;
+    int pool_mb = high_gfx ? 450 : 320;
+    if (const char* e = std::getenv("NX_UE4_STREAM_POOL_MB"); e && *e) {
+        int v = std::atoi(e);
+        if (v >= 128 && v <= 2048) pool_mb = v;
+    }
+
+    std::string eng_ini =
+        "[SystemSettings]\n"
+        "r.Streaming.PoolSize=" + std::to_string(pool_mb) + "\n"
+        "r.Streaming.LimitPoolSizeToVRAM=1\n"
+        "r.Streaming.MaxTempMemoryAllowed=32\n";
+    if (unlock_fps) {
+        const int sync_interval = (fps_cap == 0) ? 0 : 1;
+        const std::string si = std::to_string(sync_interval);
+        eng_ini +=
+            "r.VSync=0\n"
+            "rhi.SyncInterval=" + si + "\n"
+            "t.MaxFPS=0\n";
+        std::string dp_ini =
+            "[Switch DeviceProfile]\n"
+            "-CVars=t.MaxFPS=30\n"
+            "-CVars=rhi.syncinterval=2\n"
+            "+CVars=t.MaxFPS=0\n"
+            "+CVars=rhi.syncinterval=" + si + "\n"
+            "+CVars=r.VSync=0\n\n"
+            "[SwitchHandheld DeviceProfile]\n"
+            "-CVars=t.MaxFPS=30\n"
+            "-CVars=rhi.syncinterval=2\n"
+            "+CVars=t.MaxFPS=0\n"
+            "+CVars=rhi.syncinterval=" + si + "\n"
+            "+CVars=r.VSync=0\n\n"
+            "[SwitchConsole DeviceProfile]\n"
+            "-CVars=t.MaxFPS=30\n"
+            "-CVars=rhi.syncinterval=2\n"
+            "+CVars=t.MaxFPS=0\n"
+            "+CVars=rhi.syncinterval=" + si + "\n"
+            "+CVars=r.VSync=0\n";
+        std::string gus_ini =
+            "[/Script/Engine.GameUserSettings]\n"
+            "bUseVSync=False\n"
+            "FrameRateLimit=0.000000\n";
+        add_virtual_file("Majesty/Config/UserDeviceProfiles.ini", std::move(dp_ini));
+        add_virtual_file("Majesty/Config/UserGameUserSettings.ini", std::move(gus_ini));
+        log("octopath2: unlocked UE4 FPS via virtual User*.ini (NX_FPS_CAP=%d, rhi.syncinterval=%d, StreamPool=%d MB)",
+            fps_cap, sync_interval, pool_mb);
+    } else {
+        log("octopath2: virtual UserEngine.ini active (StreamPool=%d MB)", pool_mb);
+    }
+    eng_ini +=
+        "\n[/Script/Engine.GarbageCollectionSettings]\n"
+        "gc.TimeBetweenPurgingPendingKillObjects=20.0\n";
+    add_virtual_file("Majesty/Config/UserEngine.ini", std::move(eng_ini));
 }
 
 void game::renderer_start() {
     static std::atomic<bool> started{false};
     if (started.exchange(true)) return;
-    log("octopath2 build: %s (UE4 4.27.2 cross-GPU: low-end Adreno + Xclipse/PowerVR ASTC & safety, 5-tap CAS, FXAA bypass, streamed texture fix)",
+    log("octopath2 build: %s (UE4 4.27.2 cross-GPU: 60/MAX FPS, redesigned touch controls, Android 10 fix, landscape/flicker/Xclipse fixes, RAM/VRAM optimizations)",
         kPerfBuildTag);
 #if defined(__ANDROID__)
     setenv("NX_CLEARS_V2", "1", 0);
     setenv("NX_LOAD_CLEAR", "0", 0);
     // Keep D32_SFLOAT_S8_UINT (NX_D24S8=0): UE4 uses Reverse-Z depth precision.
     setenv("NX_D24S8", "0", 0);
-    // Native 32-bit B10G11R11_UFLOAT HDR (halves tile & DRAM bandwidth on SceneColor/Bloom/Post; NClamp(0,64512) guarded).
-    setenv("NX_R11G11B10_NATIVE", "1", 0);
-    // Mali Valhall zero-regression SPIR-V optimizations: strip debug/DontUnroll + EarlyFragmentTests (FPK) +
-    // strictly allowlisted pure 2D color post-fx FP16 (never SkyLight/LocalLights/3D LUTs/EyeAdaptation).
-    setenv("NX_MALI_SPIRV_OPT", "1", 0);
-    setenv("NX_MALI_EARLY_TESTS", "1", 0);
-    setenv("NX_MALI_FP16_POSTFX", "1", 0);
+    // Note: Native B10G11R11_UFLOAT (nvn_caps.cpp) and Mali Valhall SPIR-V optimizations (NX_MALI_SPIRV_OPT,
+    // NX_MALI_EARLY_TESTS, NX_MALI_FP16_POSTFX in nvn_spirv_patch.cpp) default ON for Mali after Vulkan init
+    // so they never leak onto Samsung Xclipse or Qualcomm Adreno.
     setenv("NX_MALI_CAS", "2", 0);
     setenv("NX_SKIP_FXAA", "1", 0);
     // Skip useless GPU->CPU compute write-backs (0% words changed across entire game; GPU->GPU reads stay in g_regions).
@@ -99,6 +159,8 @@ void game::renderer_start() {
     // UE4's nnMain (0x50) spawns the real GameThread (0x52) + RenderThread + AsyncLoadingThread and sleeps in WaitThread.
     // Do not trap UE4's GameThread and loading threads on Little A55 cores while Big A76 CPU 6 sits idle.
     setenv("NX_WORKER_LITTLE", "0", 0);
+    // Lightweight submit-only GPU timestamps (feeds MediaTek ADPF gpu_busy_last_frame_ns() + L0 trace pass timing).
+    setenv("NX_GPU_PROFILE", "3", 0);
     // Keep RAM footprint lean on 7.5 GB Android devices so background apps stay alive.
     setenv("NX_BUFFER_CACHE_MB", "48", 0);
     setenv("NX_CMD_BUDGET_MB", "64", 0);

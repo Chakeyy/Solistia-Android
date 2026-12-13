@@ -1,8 +1,12 @@
 // Process-level SVCs and state that do not touch the scheduler: svcGetInfo, thread core masks, transfer memory
 // mappings, and the initial static TLS every thread starts with. kernel.cpp dispatches to these.
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
+#if defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 #include <nx/game.h>
 #include <nx/runtime.h>
@@ -14,6 +18,34 @@ namespace nx {
 
 // ---- svcGetInfo -------------------------------------------------------------------------------------------------
 
+static uint64_t total_memory_available() {
+    static const uint64_t bytes = []() -> uint64_t {
+        uint64_t out = 0xCD500000ull;  // ~3.2 GiB (3285 MiB) standard Switch application limit
+        double host_gb = 0.0;
+#if defined(__ANDROID__)
+        const long pages = sysconf(_SC_PHYS_PAGES);
+        const long page_sz = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page_sz > 0) host_gb = (double(pages) * double(page_sz)) / double(1ull << 30);
+#endif
+        if (const char* e = std::getenv("NX_TOTAL_MEM_MB"); e && *e) {
+            const long mb = std::atol(e);
+            if (mb >= 1024 && mb <= 3285) out = (uint64_t(mb) << 20) & ~0x1FFFFFull;
+        }
+#if defined(__ANDROID__)
+        else if (std::strcmp(game::kInfo.id, "octopath2") == 0 && host_gb > 0.0 && host_gb <= 8.5) {
+            // UE4's title screen alone commits ~1660 MiB (vamm 1587 MB + overhead), so 1664 MiB OOMs
+            // right after logos. 2560 MiB (2.5 GiB) gives UE4 ~900 MiB of gameplay headroom above title
+            // while staying 725 MiB below Switch's 3285 MiB limit (paired with 320 MB StreamPool +
+            // MADV_DONTNEED GPU pool release). Override via NX_TOTAL_MEM_MB.
+            out = uint64_t(2560) << 20;
+        }
+#endif
+        log("memory: TotalMemoryAvailable = %llu MB (host %.1f GB)", (unsigned long long)(out >> 20), host_gb);
+        return out;
+    }();
+    return bytes;
+}
+
 uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
     (void)handle;
     rc = 0;
@@ -24,8 +56,8 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
         case 3: return kAliasSize;
         case 4: return kHeapBase;
         case 5: return kHeapMax;
-        case 6: return 0xCD500000;  // TotalMemoryAvailable (~3.2 GiB, like an application)
-        case 7: return heap_size() + 0x4000000;
+        case 6: return total_memory_available();
+        case 7: return std::min<uint64_t>(heap_size() + vamm_size() + uint64_t(0x4000000), total_memory_available());
         case 8: return 0;  // IsCurrentProcessBeingDebugged
         case 9: return 0;  // ResourceLimit handle
         case 10: return 0;  // IdleTickCount
@@ -41,8 +73,8 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
             static uint64_t ctx = kernel_alloc(0x1000);
             return ctx;
         }
-        case 21: return 0xCD500000;
-        case 22: return heap_size() + 0x4000000;
+        case 21: return total_memory_available();
+        case 22: return std::min<uint64_t>(heap_size() + vamm_size() + uint64_t(0x4000000), total_memory_available());
         case 23: return 1;  // IsApplication
         case 0xF0000002: return 0;  // ThreadTickCount
         default:

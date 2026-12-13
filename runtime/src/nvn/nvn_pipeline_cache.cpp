@@ -5,6 +5,9 @@
 // NX_PIPELINE_CACHE=0: no cache (bisecting, or to measure first-run stutter).
 #include <cstdio>
 #include <cstdlib>
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
 #include <vector>
 
 #include <atomic>
@@ -69,6 +72,9 @@ std::vector<uint8_t> read_cache_file(const std::string& path) {
             size_t read_bytes = std::fread(data.data(), 1, data.size(), f);
             data.resize(read_bytes);
         }
+#if defined(__linux__)
+        posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
+#endif
         std::fclose(f);
     }
     return data;
@@ -100,8 +106,11 @@ VkPipelineCache pipeline_cache() {
         ci.initialDataSize = 0, ci.pInitialData = nullptr;  // a cache the driver refuses: start empty
         p_vkCreatePipelineCache(vk_device(), &ci, nullptr, &g_cache);
     }
-    g_saved_size = data.size();
-    log("nvn/vk: pipeline cache %s (%zu bytes loaded)", g_path.c_str(), data.size());
+    const size_t loaded_sz = data.size();
+    std::vector<uint8_t>().swap(data);
+    plat::purge_heap();
+    g_saved_size = loaded_sz;
+    log("nvn/vk: pipeline cache %s (%zu bytes loaded)", g_path.c_str(), loaded_sz);
     return g_cache;
 }
 
@@ -264,9 +273,10 @@ void creation_log(uint64_t frames) {
         g_cache_dirty.store(false, std::memory_order_release);
         std::thread([] {
             plat::set_thread_name("cache-writer");
-            plat::reset_current_thread_affinity("cache-writer");
-            plat::set_thread_priority(10);
+            plat::pin_current_thread_to_little_cores("cache-writer");
+            plat::set_thread_priority(15);
             pipeline_cache_save();
+            plat::purge_heap();
             g_save_in_flight.store(false, std::memory_order_release);
         }).detach();
     }

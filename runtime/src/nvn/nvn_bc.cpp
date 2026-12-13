@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <nx/game.h>
 
 #include "nvn_vk.h"
+#include "platform.h"
 
 namespace nx::nvn {
 
@@ -499,21 +501,29 @@ Kind kind(uint32_t nvn) {
     }
 }
 
-// ---- Direct BC1/BC1a/BC3 -> native ASTC 4x4 transcoder (Mali hardware compression: 1 B/px vs 4 B/px RGBA8) ----
+// ---- Direct BC1/BC1a/BC3/BC5/BC7 -> native ASTC 4x4 transcoder (Mali hardware compression: 1 B/px vs 2-4 B/px) ----
 struct AstcLut {
     uint8_t trit_enc[243]{};
+    uint8_t quint_enc[125]{};
     struct C48 {
         uint8_t digit;
         uint8_t low4;
         uint8_t val;
     };
+    struct C160 {
+        uint8_t digit;
+        uint8_t low5;
+        uint8_t val;
+    };
     C48 c48[256]{};
+    C160 c160[256]{};
 };
 
 const AstcLut& astc_lut() {
     static const AstcLut lut = [] {
         AstcLut t{};
         std::memset(t.trit_enc, 0xFF, sizeof(t.trit_enc));
+        std::memset(t.quint_enc, 0xFF, sizeof(t.quint_enc));
         auto bit = [](uint32_t v, int i) -> uint32_t { return (v >> i) & 1u; };
         for (uint32_t b = 0; b < 256; b++) {
             uint32_t c, t3, t4;
@@ -532,6 +542,26 @@ const AstcLut& astc_lut() {
             else t2 = bit(c, 4), t1 = (c >> 2) & 3u, t0 = (bit(c, 1) << 1) | (bit(c, 0) & ~bit(c, 1) & 1u);
             const uint32_t idx = (((t4 * 3u + t3) * 3u + t2) * 3u + t1) * 3u + t0;
             if (idx < 243u && t.trit_enc[idx] == 0xFF) t.trit_enc[idx] = uint8_t(b);
+        }
+        for (uint32_t q = 0; q < 128; q++) {
+            uint32_t q0, q1, q2;
+            if (((q >> 1) & 3u) == 3u && ((q >> 5) & 3u) == 0u) {
+                q2 = (bit(q, 0) << 2) | ((bit(q, 4) & ~bit(q, 0) & 1u) << 1) | (bit(q, 3) & ~bit(q, 0) & 1u);
+                q1 = 4;
+                q0 = 4;
+            } else {
+                uint32_t c;
+                if (((q >> 1) & 3u) == 3u)
+                    q2 = 4, c = (((q >> 3) & 3u) << 3) | (((~q >> 5) & 3u) << 1) | (q & 1u);
+                else
+                    q2 = (q >> 5) & 3u, c = q & 0x1Fu;
+                if ((c & 7u) == 5u) q1 = 4, q0 = (c >> 3) & 3u;
+                else q1 = (c >> 3) & 3u, q0 = c & 7u;
+            }
+            if (q0 < 5u && q1 < 5u && q2 < 5u) {
+                const uint32_t idx = (q2 * 5u + q1) * 5u + q0;
+                if (t.quint_enc[idx] == 0xFF) t.quint_enc[idx] = uint8_t(q);
+            }
         }
         // Unquantized values for ASTC crange=13 (trits=1, bits=4 -> 48 levels).
         AstcLut::C48 vals[48];
@@ -553,6 +583,27 @@ const AstcLut& astc_lut() {
                 if (err < berr) berr = err, best = j;
             }
             t.c48[v] = vals[best];
+        }
+        // Unquantized values for ASTC crange=18 (quints=1, bits=5 -> 160 levels, max error <= 1 LSB).
+        AstcLut::C160 qvals[160];
+        int nq = 0;
+        for (uint32_t d = 0; d < 5; d++) {
+            for (uint32_t low = 0; low < 32; low++) {
+                const uint32_t a = (low & 1u) ? 0x1FFu : 0u;
+                const uint32_t bits = low >> 1;
+                const uint32_t bv = (bits << 5) | (bits >> 3);
+                const uint32_t tv = (d * 6u + bv) ^ a;
+                const uint8_t u = uint8_t((a & 0x80u) | (tv >> 2));
+                qvals[nq++] = {uint8_t(d), uint8_t(low), u};
+            }
+        }
+        for (int v = 0; v < 256; v++) {
+            int best = 0, berr = 999;
+            for (int j = 0; j < 160; j++) {
+                int err = std::abs(int(qvals[j].val) - v);
+                if (err < berr) berr = err, best = j;
+            }
+            t.c160[v] = qvals[best];
         }
         return t;
     }();
@@ -771,6 +822,339 @@ bool bc3_to_astc4x4(const uint8_t* b, uint8_t out[16]) {
     return false;
 }
 
+// Single-plane 4x4 ASTC (mode 0x053, 3-bit weights, CEM=8 RGB direct, 8-bit endpoints) for opaque BC7 blocks.
+inline void emit_astc_rgb8(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1, uint8_t b1,
+                           uint64_t w48, uint8_t out[16]) {
+    if ((int(r1) + g1 + b1) < (int(r0) + g0 + b0)) {
+        std::swap(r0, r1), std::swap(g0, g1), std::swap(b0, b1);
+        w48 ^= 0x0000FFFFFFFFFFFFull;
+    }
+    const uint64_t hdr = 0x053ull | (8ull << 13);
+    const uint64_t ep = uint64_t(r0) | (uint64_t(r1) << 8) | (uint64_t(g0) << 16) |
+                        (uint64_t(g1) << 24) | (uint64_t(b0) << 32) | (uint64_t(b1) << 40);
+    const uint64_t w0 = hdr | (ep << 17);
+    const uint64_t w1 = uint64_t(b1 >> 7) | astc_rev64(w48);
+    write_astc128(w0, w1, out);
+}
+
+// CPU fallback BC7 -> native ASTC 4x4 encoder (matches GPU compute kBc7AstcTranscodeSpirv:
+// void-extent for solid blocks, 1-plane 3-bit RGB / 2-bit RGBA + 2-plane 2-bit dual-channel C48).
+bool bc7_to_astc4x4(const uint8_t* b, uint8_t out[16]) {
+    uint8_t px[16][4];
+    bc7(b, px);
+    uint8_t cmin[4] = {px[0][0], px[0][1], px[0][2], px[0][3]};
+    uint8_t cmax[4] = {px[0][0], px[0][1], px[0][2], px[0][3]};
+    for (int i = 1; i < 16; i++) {
+        for (int c = 0; c < 4; c++) {
+            if (px[i][c] < cmin[c]) cmin[c] = px[i][c];
+            if (px[i][c] > cmax[c]) cmax[c] = px[i][c];
+        }
+    }
+    const bool all_opaque = (cmin[3] == 255);
+    if (cmin[0] == cmax[0] && cmin[1] == cmax[1] && cmin[2] == cmax[2] && cmin[3] == cmax[3]) {
+        const uint64_t w0 = 0xFFFFFDFCull | (0xFFFFFFFFull << 32);
+        const uint64_t w1 = uint64_t(uint32_t(cmin[0]) * 257u) |
+                            (uint64_t(uint32_t(cmin[1]) * 257u) << 16) |
+                            (uint64_t(uint32_t(cmin[2]) * 257u) << 32) |
+                            (uint64_t(uint32_t(cmin[3]) * 257u) << 48);
+        write_astc128(w0, w1, out);
+        return all_opaque;
+    }
+
+    const AstcLut& lut = astc_lut();
+    auto fit_dual = [&](int ccs, uint8_t dst[16]) -> float {
+        float mean[4] = {};
+        for (int i = 0; i < 16; i++)
+            for (int c = 0; c < 4; c++) mean[c] += float(px[i][c]);
+        for (int c = 0; c < 4; c++) mean[c] *= (1.0f / 16.0f);
+        int p0 = 0;
+        float best_d = -1.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = 0.0f;
+            for (int c = 0; c < 4; c++) {
+                if (c == ccs) continue;
+                float v = float(px[i][c]) - mean[c];
+                d += v * v;
+            }
+            if (d > best_d) best_d = d, p0 = i;
+        }
+        int p1 = p0;
+        best_d = -1.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = 0.0f;
+            for (int c = 0; c < 4; c++) {
+                if (c == ccs) continue;
+                float v = float(px[i][c]) - float(px[p0][c]);
+                d += v * v;
+            }
+            if (d > best_d) best_d = d, p1 = i;
+        }
+        float axis[4] = {};
+        float axis_len2 = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            if (c == ccs) continue;
+            axis[c] = float(px[p1][c]) - float(px[p0][c]);
+            axis_len2 += axis[c] * axis[c];
+        }
+        int i0 = 0, i1 = 0;
+        if (axis_len2 > 0.5f) {
+            float mn = 1e30f, mx = -1e30f;
+            for (int i = 0; i < 16; i++) {
+                float pr = 0.0f;
+                for (int c = 0; c < 4; c++)
+                    if (c != ccs) pr += float(px[i][c]) * axis[c];
+                if (pr < mn) mn = pr, i0 = i;
+                if (pr > mx) mx = pr, i1 = i;
+            }
+        }
+        AstcLut::C48 q0[4], q1[4];
+        for (int c = 0; c < 4; c++) {
+            uint8_t v0 = (c == ccs) ? cmin[c] : px[i0][c];
+            uint8_t v1 = (c == ccs) ? cmax[c] : px[i1][c];
+            q0[c] = lut.c48[v0];
+            q1[c] = lut.c48[v1];
+        }
+        float pd[4] = {}, pden = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            if (c == ccs) continue;
+            pd[c] = float(q1[c].val) - float(q0[c].val);
+            pden += pd[c] * pd[c];
+        }
+        if (pden < 1.0f) pden = 1.0f;
+        const float cd = std::max(1.0f, float(q1[ccs].val) - float(q0[ccs].val));
+        uint64_t w64 = 0;
+        float err = 0.0f;
+        for (int i = 0; i < 16; i++) {
+            float num = 0.0f;
+            for (int c = 0; c < 4; c++)
+                if (c != ccs) num += (float(px[i][c]) - float(q0[c].val)) * pd[c];
+            int pw = int(std::clamp(num / pden * 3.0f + 0.5f, 0.0f, 3.0f));
+            int cw = int(std::clamp((float(px[i][ccs]) - float(q0[ccs].val)) / cd * 3.0f + 0.5f, 0.0f, 3.0f));
+            w64 |= uint64_t(uint32_t(pw) | (uint32_t(cw) << 2)) << (4 * i);
+            for (int c = 0; c < 4; c++) {
+                const uint32_t w = (c == ccs) ? kWeights2[cw] : kWeights2[pw];
+                const float dec = (float(64u - w) * float(q0[c].val) + float(w) * float(q1[c].val)) * (1.0f / 64.0f);
+                const float diff = float(px[i][c]) - dec;
+                err += diff * diff;
+            }
+        }
+        if (int(q1[0].val) + q1[1].val + q1[2].val < int(q0[0].val) + q0[1].val + q0[2].val) {
+            for (int c = 0; c < 4; c++) std::swap(q0[c], q1[c]);
+            w64 ^= 0xFFFFFFFFFFFFFFFFull;
+        }
+        const AstcLut::C48 ep[8] = {q0[0], q1[0], q0[1], q1[1], q0[2], q1[2], q0[3], q1[3]};
+        const uint64_t w0 = 0x442ull | (12ull << 13) | (pack_c48_ep8(lut, ep) << 17) | (uint64_t(ccs) << 62);
+        write_astc128(w0, astc_rev64(w64), dst);
+        return err;
+    };
+
+    if (all_opaque) {
+        float mean[3] = {};
+        for (int i = 0; i < 16; i++)
+            for (int c = 0; c < 3; c++) mean[c] += float(px[i][c]);
+        for (int c = 0; c < 3; c++) mean[c] *= (1.0f / 16.0f);
+        int p0 = 0;
+        float best_d = -1.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                float v = float(px[i][c]) - mean[c];
+                d += v * v;
+            }
+            if (d > best_d) best_d = d, p0 = i;
+        }
+        int p1 = p0;
+        best_d = -1.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                float v = float(px[i][c]) - float(px[p0][c]);
+                d += v * v;
+            }
+            if (d > best_d) best_d = d, p1 = i;
+        }
+        float axis[3] = {float(px[p1][0]) - float(px[p0][0]),
+                         float(px[p1][1]) - float(px[p0][1]),
+                         float(px[p1][2]) - float(px[p0][2])};
+        int i0 = 0, i1 = 0;
+        if (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] > 0.5f) {
+            float mn = 1e30f, mx = -1e30f;
+            for (int i = 0; i < 16; i++) {
+                float pr = float(px[i][0]) * axis[0] + float(px[i][1]) * axis[1] + float(px[i][2]) * axis[2];
+                if (pr < mn) mn = pr, i0 = i;
+                if (pr > mx) mx = pr, i1 = i;
+            }
+        }
+        float e0[3] = {float(px[i0][0]), float(px[i0][1]), float(px[i0][2])};
+        float e1[3] = {float(px[i1][0]), float(px[i1][1]), float(px[i1][2])};
+        for (int it = 0; it < 2; it++) {
+            float d[3] = {e1[0] - e0[0], e1[1] - e0[1], e1[2] - e0[2]};
+            float den = std::max(1.0f, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            float a00 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+            float b0[3] = {}, b1[3] = {};
+            for (int i = 0; i < 16; i++) {
+                float t = ((float(px[i][0]) - e0[0]) * d[0] + (float(px[i][1]) - e0[1]) * d[1] +
+                           (float(px[i][2]) - e0[2]) * d[2]) / den;
+                int wi = int(std::clamp(t * 7.0f + 0.5f, 0.0f, 7.0f));
+                float fw = float(kWeights3[wi]) * (1.0f / 64.0f), iw = 1.0f - fw;
+                a00 += iw * iw; a01 += iw * fw; a11 += fw * fw;
+                for (int c = 0; c < 3; c++) b0[c] += iw * float(px[i][c]), b1[c] += fw * float(px[i][c]);
+            }
+            float det = a00 * a11 - a01 * a01;
+            if (det > 1e-4f) {
+                float inv = 1.0f / det;
+                for (int c = 0; c < 3; c++) {
+                    e0[c] = std::clamp(std::floor((a11 * b0[c] - a01 * b1[c]) * inv + 0.5f), 0.0f, 255.0f);
+                    e1[c] = std::clamp(std::floor((-a01 * b0[c] + a00 * b1[c]) * inv + 0.5f), 0.0f, 255.0f);
+                }
+            }
+        }
+        uint8_t u0[3] = {uint8_t(e0[0] + 0.5f), uint8_t(e0[1] + 0.5f), uint8_t(e0[2] + 0.5f)};
+        uint8_t u1[3] = {uint8_t(e1[0] + 0.5f), uint8_t(e1[1] + 0.5f), uint8_t(e1[2] + 0.5f)};
+        float d[3] = {float(u1[0]) - float(u0[0]), float(u1[1]) - float(u0[1]), float(u1[2]) - float(u0[2])};
+        float den = std::max(1.0f, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        uint64_t w48 = 0;
+        float err_1p = 0.0f, ch_err[3] = {};
+        for (int i = 0; i < 16; i++) {
+            float t = ((float(px[i][0]) - float(u0[0])) * d[0] + (float(px[i][1]) - float(u0[1])) * d[1] +
+                       (float(px[i][2]) - float(u0[2])) * d[2]) / den;
+            uint32_t wi = uint32_t(std::clamp(t * 7.0f + 0.5f, 0.0f, 7.0f));
+            w48 |= uint64_t(wi) << (3 * i);
+            const uint32_t w = kWeights3[wi];
+            for (int c = 0; c < 3; c++) {
+                float dec = (float(64u - w) * float(u0[c]) + float(w) * float(u1[c])) * (1.0f / 64.0f);
+                float df = float(px[i][c]) - dec;
+                ch_err[c] += df * df;
+                err_1p += df * df;
+            }
+        }
+        emit_astc_rgb8(u0[0], u0[1], u0[2], u1[0], u1[1], u1[2], w48, out);
+        if (err_1p > 1200.0f) {
+            int best_ccs = (ch_err[1] >= ch_err[0] && ch_err[1] >= ch_err[2]) ? 1
+                           : (ch_err[2] >= ch_err[0]) ? 2 : 0;
+            uint8_t cand[16];
+            if (fit_dual(best_ccs, cand) < err_1p) std::memcpy(out, cand, 16);
+        }
+        return true;
+    }
+
+    // Non-opaque block: try 1-plane 2-bit RGBA vs 2-plane (alpha separate).
+    float mean[4] = {};
+    for (int i = 0; i < 16; i++)
+        for (int c = 0; c < 4; c++) mean[c] += float(px[i][c]);
+    for (int c = 0; c < 4; c++) mean[c] *= (1.0f / 16.0f);
+    int p0 = 0;
+    float best_d = -1.0f;
+    for (int i = 0; i < 16; i++) {
+        float d = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            float v = float(px[i][c]) - mean[c];
+            d += v * v;
+        }
+        if (d > best_d) best_d = d, p0 = i;
+    }
+    int p1 = p0;
+    best_d = -1.0f;
+    for (int i = 0; i < 16; i++) {
+        float d = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            float v = float(px[i][c]) - float(px[p0][c]);
+            d += v * v;
+        }
+        if (d > best_d) best_d = d, p1 = i;
+    }
+    float axis[4] = {}, axis_len2 = 0.0f;
+    for (int c = 0; c < 4; c++) {
+        axis[c] = float(px[p1][c]) - float(px[p0][c]);
+        axis_len2 += axis[c] * axis[c];
+    }
+    int i0 = 0, i1 = 0;
+    if (axis_len2 > 0.5f) {
+        float mn = 1e30f, mx = -1e30f;
+        for (int i = 0; i < 16; i++) {
+            float pr = float(px[i][0]) * axis[0] + float(px[i][1]) * axis[1] +
+                       float(px[i][2]) * axis[2] + float(px[i][3]) * axis[3];
+            if (pr < mn) mn = pr, i0 = i;
+            if (pr > mx) mx = pr, i1 = i;
+        }
+    }
+    uint8_t u0[4] = {px[i0][0], px[i0][1], px[i0][2], px[i0][3]};
+    uint8_t u1[4] = {px[i1][0], px[i1][1], px[i1][2], px[i1][3]};
+    float d[4] = {float(u1[0]) - float(u0[0]), float(u1[1]) - float(u0[1]),
+                  float(u1[2]) - float(u0[2]), float(u1[3]) - float(u0[3])};
+    float den = std::max(1.0f, d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3]);
+    uint32_t w32 = 0;
+    float err_1p = 0.0f;
+    for (int i = 0; i < 16; i++) {
+        float t = ((float(px[i][0]) - float(u0[0])) * d[0] + (float(px[i][1]) - float(u0[1])) * d[1] +
+                   (float(px[i][2]) - float(u0[2])) * d[2] + (float(px[i][3]) - float(u0[3])) * d[3]) / den;
+        uint32_t wi = uint32_t(std::clamp(t * 3.0f + 0.5f, 0.0f, 3.0f));
+        w32 |= wi << (2 * i);
+        const uint32_t w = kWeights2[wi];
+        for (int c = 0; c < 4; c++) {
+            float dec = (float(64u - w) * float(u0[c]) + float(w) * float(u1[c])) * (1.0f / 64.0f);
+            float df = float(px[i][c]) - dec;
+            err_1p += df * df;
+        }
+    }
+    emit_astc_rgba4(u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3], w32, out);
+    if (cmin[3] != cmax[3] && err_1p > 400.0f) {
+        uint8_t cand[16];
+        if (fit_dual(3, cand) < err_1p) std::memcpy(out, cand, 16);
+    }
+    return false;
+}
+
+// Pack 6 crange=18 (160-level) endpoint values into 44 bits for dual-plane ASTC 4x4 (mode 0x442, CEM=8, CCS=1).
+inline uint64_t pack_c160_ep6(const AstcLut& lut, const AstcLut::C160 ep[6]) {
+    auto pack3 = [&](const AstcLut::C160 v[3]) -> uint64_t {
+        const uint32_t q = lut.quint_enc[(uint32_t(v[2].digit) * 5u + v[1].digit) * 5u + v[0].digit];
+        uint64_t o = 0;
+        o |= uint64_t(v[0].low5) | (uint64_t(q & 7u) << 5);
+        o |= (uint64_t(v[1].low5) << 8) | (uint64_t((q >> 3) & 3u) << 13);
+        o |= (uint64_t(v[2].low5) << 15) | (uint64_t((q >> 5) & 3u) << 20);
+        return o;
+    };
+    return pack3(ep) | (pack3(ep + 3) << 22);
+}
+
+// BC5 UNORM -> native ASTC 4x4 UNORM (R, G, 0.0, 1.0): 1 B/px vs 2 B/px R8G8_UNORM.
+// Flat blocks use exact LDR 2D void-extent; varying blocks use dual-plane CEM=8 (CCS=1 Green, crange=18 160-level).
+void bc5_to_astc4x4(const uint8_t* b, uint8_t out[16]) {
+    uint8_t r[16], g[16];
+    bc4(b, r, false);
+    bc4(b + 8, g, false);
+    uint8_t rmin = r[0], rmax = r[0], gmin = g[0], gmax = g[0];
+    for (int i = 1; i < 16; i++) {
+        if (r[i] < rmin) rmin = r[i];
+        if (r[i] > rmax) rmax = r[i];
+        if (g[i] < gmin) gmin = g[i];
+        if (g[i] > gmax) gmax = g[i];
+    }
+    if (rmin == rmax && gmin == gmax) {
+        const uint64_t w0 = 0xFFFFFFFFFFFFFDFCull;
+        const uint64_t w1 = uint64_t(uint32_t(rmin) * 257u) | (uint64_t(uint32_t(gmin) * 257u) << 16) |
+                            (0xFFFFull << 48);
+        write_astc128(w0, w1, out);
+        return;
+    }
+    const AstcLut& lut = astc_lut();
+    const AstcLut::C160 ep[6] = {lut.c160[rmin], lut.c160[rmax], lut.c160[gmin],
+                                 lut.c160[gmax], lut.c160[0],    lut.c160[0]};
+    const uint64_t w0 = 0x442ull | (8ull << 13) | (pack_c160_ep6(lut, ep) << 17) | (1ull << 62);
+    const uint32_t rspan = uint32_t(rmax - rmin);
+    const uint32_t gspan = uint32_t(gmax - gmin);
+    uint64_t w64 = 0;
+    for (int i = 0; i < 16; i++) {
+        uint32_t rw = rspan ? (3u * uint32_t(r[i] - rmin) + (rspan >> 1)) / rspan : 0u;
+        uint32_t gw = gspan ? (3u * uint32_t(g[i] - gmin) + (gspan >> 1)) / gspan : 0u;
+        if (rw > 3u) rw = 3u;
+        if (gw > 3u) gw = 3u;
+        w64 |= uint64_t(rw | (gw << 2)) << (4 * i);
+    }
+    write_astc128(w0, astc_rev64(w64), out);
+}
+
 void decode_rows(Kind k, const uint8_t* blocks, uint32_t width, uint32_t height, uint32_t bw, uint32_t bh,
                  uint32_t bytes, uint32_t block_size, uint32_t row_begin, uint32_t row_end, uint8_t* out,
                  bool astc_out, std::atomic<bool>* has_transp) {
@@ -780,8 +1164,12 @@ void decode_rows(Kind k, const uint8_t* blocks, uint32_t width, uint32_t height,
             for (uint32_t bx = 0; bx < bw; bx++) {
                 const uint8_t* b = blocks + (uint64_t(row) * bw + bx) * block_size;
                 uint8_t* dst = out + (uint64_t(row) * bw + bx) * 16u;
-                if (k == kBc3) {
+                if (k == kBc7) {
+                    if (!bc7_to_astc4x4(b, dst)) local_transp = true;
+                } else if (k == kBc3) {
                     if (!bc3_to_astc4x4(b, dst)) local_transp = true;
+                } else if (k == kBc5) {
+                    bc5_to_astc4x4(b, dst);
                 } else {
                     if (k == kBc1a && !local_transp) {
                         const uint16_t c0 = uint16_t(b[0] | (b[1] << 8));
@@ -969,6 +1357,11 @@ class BcPool {
         }
     }
     void worker_loop() {
+        plat::set_thread_name("bc-worker");
+#if defined(__ANDROID__)
+        plat::pin_current_thread_to_little_cores("bc-worker");
+        plat::set_thread_priority(4);
+#endif
         uint64_t seen = 0;
         for (;;) {
             BcTask* t = nullptr;
@@ -1027,8 +1420,23 @@ static bool bc_astc_enabled() {
     static const bool on = [] {
         if (const char* e = std::getenv("NX_MALI_BC_ASTC")) return e[0] != '0';
 #if defined(__ANDROID__)
-        return (is_mali() || is_xclipse() || is_powervr()) && astc_native() &&
-               (std::strcmp(game::kInfo.id, "fe3h") == 0 || std::strcmp(game::kInfo.id, "octopath2") == 0);
+        return (is_mali() || is_powervr()) && astc_native() &&
+               (std::strcmp(game::kInfo.id, "fe3h") == 0 || std::strcmp(game::kInfo.id, "octopath2") == 0 ||
+                std::strcmp(game::kInfo.id, "trailssky1st") == 0);
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+static bool bc7_astc_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("NX_MALI_BC7_ASTC")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return (is_mali() || is_powervr()) && astc_native() &&
+               (std::strcmp(game::kInfo.id, "fe3h") == 0 || std::strcmp(game::kInfo.id, "octopath2") == 0 ||
+                std::strcmp(game::kInfo.id, "trailssky1st") == 0);
 #else
         return false;
 #endif
@@ -1038,12 +1446,26 @@ static bool bc_astc_enabled() {
 
 bool bc_astc_transcode(uint32_t nvn_format) {
     if (!bc_astc_enabled() || !bc_host_decode(nvn_format)) return false;
+    static const bool bc5_astc = [] {
+        const char* e = std::getenv("NX_MALI_BC5_ASTC");
+        return !(e && e[0] == '0');
+    }();
     Kind k = kind(nvn_format);
-    if (k != kBc1 && k != kBc1a && k != kBc3) return false;
+    if (k == kBc7) {
+        if (!bc7_astc_enabled()) return false;
+        static bool logged_bc7 = false;
+        if (!logged_bc7) {
+            logged_bc7 = true;
+            log("nvn/vk: Mali BC7 -> native ASTC 4x4 transcoding active (4x VRAM & texture bandwidth reduction)");
+        }
+        return true;
+    }
+    if (k != kBc1 && k != kBc1a && k != kBc3 && !(bc5_astc && k == kBc5)) return false;
     static bool logged = false;
     if (!logged) {
         logged = true;
-        log("nvn/vk: Mali BC1/BC1a/BC3 -> native ASTC 4x4 transcoding active (4x VRAM & texture bandwidth reduction)");
+        log("nvn/vk: Mali BC1/BC1a/BC3%s -> native ASTC 4x4 transcoding active (VRAM & texture bandwidth reduction)",
+            bc5_astc ? "/BC5" : "");
     }
     return true;
 }

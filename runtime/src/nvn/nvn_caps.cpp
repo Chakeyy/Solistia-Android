@@ -6,6 +6,8 @@
 #include <cstring>
 #include <string>
 
+#include <nx/game.h>
+
 #include "nvn_vk.h"
 
 namespace nx::nvn {
@@ -99,10 +101,13 @@ bool native_r11g11b10() {
 #if defined(__ANDROID__)
     if (!vk_physical()) return false;  // asked before the device exists: not decided yet
     const char* force_native = std::getenv("NX_R11G11B10_NATIVE");
-    const bool allow_mali = force_native && force_native[0] == '1';
+    const bool force_on = force_native && force_native[0] == '1';
+    const bool force_off = force_native && force_native[0] == '0';
     // Mali and Xclipse GPUs may produce NaNs and green/purple flickering with B10G11R11_UFLOAT; keep RGBA16F unless
-    // opted in with NX_R11G11B10_NATIVE=1.
-    if ((is_mali() || is_xclipse()) && !allow_mali) {
+    // opted in with NX_R11G11B10_NATIVE=1. Octopath Traveler II enables NClamp(0,64512)-guarded native B10G11R11_UFLOAT
+    // on Mali by default while keeping Samsung Xclipse on RGBA16F unless explicitly forced.
+    const bool allow_mali = force_on || (!force_off && std::strcmp(game::kInfo.id, "octopath2") == 0);
+    if ((is_mali() && !allow_mali) || (is_xclipse() && !force_on)) {
         log("nvn/vk: Mali/Xclipse GPU detected: R11G11B10F kept as RGBA16F to prevent green/purple/grey flickering");
         state.store(0, std::memory_order_release);
         return false;

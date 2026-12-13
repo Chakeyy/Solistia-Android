@@ -69,6 +69,7 @@ KThread* self_thread();
 void repin_guest_workers_to_little_cores(int64_t replay_tid);
 void backtrace(CPU& c);
 uint64_t heap_size();  // svcSetHeapSize's current size
+uint64_t vamm_size();  // svcMapPhysicalMemory active mapped bytes
 
 // svc_process.cpp
 uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc);

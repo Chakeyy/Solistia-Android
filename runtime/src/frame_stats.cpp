@@ -7,10 +7,12 @@
 // thread on the middle ones; 2 puts both on everything but the slowest cluster. Re-applied every 60 ticks (Android
 // moves an app's threads between cpusets). Unset or 0: the scheduler decides, as before.
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <thread>
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #endif
@@ -173,20 +175,28 @@ void place(int role) {
 }
 
 float thermal_headroom() {
-    using Acquire = void* (*)();
-    using Headroom = float (*)(void*, int);
-    static void* mgr = nullptr;
-    static Headroom headroom = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        if (void* lib = dlopen("libandroid.so", RTLD_NOW)) {
+    // Poll Android's Thermal HAL asynchronously so a slow/stalled vendor thermal Binder service
+    // can never block replay+present at the 600-frame stats tick.
+    static std::atomic<float> g_headroom{-1.0f};
+    static std::atomic<bool> g_started{false};
+    if (!g_started.exchange(true, std::memory_order_relaxed)) {
+        std::thread([] {
+            using Acquire = void* (*)();
+            using Headroom = float (*)(void*, int);
+            void* lib = dlopen("libandroid.so", RTLD_NOW);
+            if (!lib) return;
             auto acquire = reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager"));
-            headroom = reinterpret_cast<Headroom>(dlsym(lib, "AThermal_getThermalHeadroom"));
-            if (acquire && headroom) mgr = acquire();
-        }
+            auto headroom = reinterpret_cast<Headroom>(dlsym(lib, "AThermal_getThermalHeadroom"));
+            if (!acquire || !headroom) return;
+            void* mgr = acquire();
+            if (!mgr) return;
+            for (;;) {
+                g_headroom.store(headroom(mgr, 0), std::memory_order_relaxed);
+                sleep(5);
+            }
+        }).detach();
     }
-    return mgr && headroom ? headroom(mgr, 0) : -1.0f;
+    return g_headroom.load(std::memory_order_relaxed);
 }
 #endif
 

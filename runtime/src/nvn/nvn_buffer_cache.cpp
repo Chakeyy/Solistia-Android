@@ -282,24 +282,32 @@ uint32_t size_class(uint64_t bytes) {
 uint64_t class_bytes(uint32_t c) { return kAlign << c; }
 
 void retire(const Entry& e) {
-    g_retired.push_back({e.serial, {e.block, e.offset}, e.size_class});
+    g_retired.push_back({std::max(e.serial, frame_recording_serial()), {e.block, e.offset}, e.size_class});
 }
 
 // Copies no submit bound lately, retired (their memory comes back once those submits are done).
+// Trickle-capped to 64 entries per tick with targeted geometry-cache invalidation instead of global g_evict_epoch++ wipes.
 void evict_stale() {
-    const uint64_t stale_limit = (g_used < budget() / 2) ? (kStaleSubmits * 3) : kStaleSubmits;
-    for (auto it = g_entries.begin(); it != g_entries.end();)
+    const uint64_t b = budget();
+    const uint64_t stale_limit =
+        (g_used < b * 3 / 4) ? (kStaleSubmits * 12) : (g_used < b * 7 / 8) ? (kStaleSubmits * 4) : kStaleSubmits;
+    constexpr size_t kMaxEvictPerTick = 64;
+    size_t evicted_now = 0;
+    for (auto it = g_entries.begin(); it != g_entries.end() && evicted_now < kMaxEvictPerTick;)
         if (it->second.seen + stale_limit < g_submits) {
             const uint8_t* key_p = it->first;
+            const uint64_t key_sz = it->second.size;
             clear_entry_front(key_p);
             retire(it->second);
-            g_evict_epoch++;
             g_stats_cache.evicted++;
             PageChurn& pc = g_page_churn[page_churn_index(key_p)];
             if (pc.cached_count > 0) {
                 if (--pc.cached_count == 0) pc.cached_bloom = 0;
             }
             it = g_entries.erase(it);
+            stream_cache_invalidate(key_p, key_sz);
+            index_cache_invalidate(key_p, key_sz);
+            evicted_now++;
         } else {
             ++it;
         }
@@ -371,15 +379,17 @@ uint64_t cache_evict_epoch() { return g_evict_epoch; }
 void cache_evict_address(const uint8_t* p) {
     if (!on() || !p) return;
     if (auto it = g_entries.find(p); it != g_entries.end()) {
+        const uint64_t ev_sz = it->second.size;
         clear_entry_front(p);
         retire(it->second);
-        g_evict_epoch++;
         g_stats_cache.evicted++;
         PageChurn& pc = g_page_churn[page_churn_index(p)];
         if (pc.cached_count > 0) {
             if (--pc.cached_count == 0) pc.cached_bloom = 0;
         }
         g_entries.erase(it);
+        stream_cache_invalidate(p, ev_sz);
+        index_cache_invalidate(p, ev_sz);
     }
     const uint32_t s_base = seen_slot_index(p);
     for (uint32_t step = 0; step < kSeenProbe; step++) {
@@ -461,11 +471,13 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
         // for >8 frames and then update only a few interior quads, which 3-point sample hashing misses forever.
         const bool is_large_3d_geom =
             g_is_3d_scene_draw && size >= 65536 && (g_upload_kind == kUploadVertex || g_upload_kind == kUploadIndex);
-        const uint64_t addr_phase = (reinterpret_cast<uintptr_t>(p) >> 6) & 7ull;
+        const uint64_t skip_span = (e.verified_streak >= 24) ? 64ull : (e.verified_streak >= 8) ? 32ull : 8ull;
+        const uint64_t skip_mask = skip_span - 1ull;
+        const uint64_t addr_phase = (reinterpret_cast<uintptr_t>(p) >> 6) & skip_mask;
         const bool frame_verified =
             (cur_frame == e.last_verified_frame) ||
-            (e.verified_streak >= 8 && cur_frame > e.last_verified_frame &&
-             (cur_frame - e.last_verified_frame) < 8 && ((cur_frame ^ addr_phase) & 7ull) != 0);
+            (e.verified_streak >= 3 && cur_frame > e.last_verified_frame &&
+             (cur_frame - e.last_verified_frame) < skip_span && ((cur_frame ^ addr_phase) & skip_mask) != 0);
         if (!verify && e.size == size && e.padded == padded && e.block < g_blocks.size() &&
             g_blocks[e.block].buffer != VK_NULL_HANDLE &&
             (e.last_verified_submit == g_submits ||
@@ -506,13 +518,15 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
             out = {g_blocks[e.block].buffer, e.offset, g_blocks[e.block].ptr + e.offset};
             return true;
         }
+        const uint64_t ev_sz = std::max(e.size, size);
         retire(e);  // read by the submits up to e.serial: freed after them
-        g_evict_epoch++;
         if (pc.cached_count > 0) {
             if (--pc.cached_count == 0) pc.cached_bloom = 0;
         }
         clear_entry_front(p);
         g_entries.erase(p);
+        stream_cache_invalidate(p, ev_sz);
+        index_cache_invalidate(p, ev_sz);
     }
 
     // Not cached: track candidate stability in a 4-way set-associative zero-allocation slot table until promoted.
@@ -558,9 +572,9 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
         seen.count = 1;
         if (seen.size != size || seen.hash != sh) {
             seen.unstable_streak++;
-            // Progressive backoff up to 480 submits (~160 frames) on first content mismatch
+            // Progressive backoff up to 960 submits (~240 frames) on first content mismatch
             const uint32_t shift = std::min<uint32_t>(seen.unstable_streak - 1, 4);
-            seen.skip_until = g_submits + (30ull << shift);
+            seen.skip_until = g_submits + (60ull << shift);
             g_unstable_front[u_idx] = {p, seen.skip_until};
             record_page_churn(pc);
         }

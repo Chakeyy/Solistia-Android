@@ -347,7 +347,9 @@ bool init() {
     // Dynamic state probing: Vulkan 1.3 promotes EDS1 + EDS2 to core; on 1.1/1.2 fall back to extensions.
     // EDS3 reduces blend/mask/polygonMode/depthClamp/alphaToCoverage pipeline variants further where supported.
     const bool want_dyn = !(std::getenv("NX_DYNAMIC_STATE") && std::getenv("NX_DYNAMIC_STATE")[0] == '0');
-    const bool want_eds3 = want_dyn && !is_powervr() && !(std::getenv("NX_EDS3") && std::getenv("NX_EDS3")[0] == '0');
+    const char* eds3_env = std::getenv("NX_EDS3");
+    const bool want_eds3 = want_dyn &&
+                           (eds3_env ? (eds3_env[0] != '0') : (!is_powervr() && !is_xclipse()));
     const bool has_eds1_ext = has_extension(dext, "VK_EXT_extended_dynamic_state");
     const bool has_eds2_ext = has_extension(dext, "VK_EXT_extended_dynamic_state2");
     const bool has_eds3_ext = has_extension(dext, "VK_EXT_extended_dynamic_state3");

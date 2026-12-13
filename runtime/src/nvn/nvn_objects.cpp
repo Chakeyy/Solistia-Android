@@ -148,6 +148,18 @@ namespace {
 
 // ---- memory pools -----------------------------------------------------------------------------------------------
 
+bool release_gpu_pools_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("NX_RELEASE_GPU_POOLS")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
 // NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool*, const NVNmemoryPoolBuilder*)
 void MemoryPoolInitialize(CPU& c) {
     uint64_t guest = c.x[0], builder = c.x[1];
@@ -158,6 +170,47 @@ void MemoryPoolInitialize(CPU& c) {
     p.flags = uint32_t(driver(c, "nvnMemoryPoolBuilderGetFlags", {builder}));
     p.gpu = gpu_alloc(p.size);
     pool_register(&p);
+    // Scan NVN pools (>= 1 MiB, or >= 64 KiB CPU_NO_ACCESS) per 4 KiB page and call MADV_DONTNEED ONLY on
+    // contiguous runs of pages that are already 100% zero: mathematically lossless (0 bytes modified),
+    // preserves any pre-loaded pool contents bit-for-bit, and reclaims empty guest pool pages to curb Android LMK.
+    const bool scan_pool = p.memory && (((p.flags & 1u) && p.size >= 0x10000ull) || p.size >= (1ull << 20));
+    if (release_gpu_pools_enabled() && scan_pool) {
+        constexpr uint64_t kPage = 4096ull;
+        const uint64_t lo = (p.memory + kPage - 1ull) & ~(kPage - 1ull);
+        const uint64_t hi = (p.memory + p.size) & ~(kPage - 1ull);
+        uint64_t released = 0;
+        uint64_t run_start = 0;
+        for (uint64_t pg = lo; pg < hi; pg += kPage) {
+            const auto* w = reinterpret_cast<const uint64_t*>(pg);
+            uint64_t acc = 0;
+            for (size_t i = 0; i < kPage / sizeof(uint64_t); i += 4) {
+                acc |= w[i] | w[i + 1] | w[i + 2] | w[i + 3];
+                if (acc) break;
+            }
+            if (acc == 0) {
+                if (!run_start) run_start = pg;
+            } else if (run_start) {
+                const uint64_t len = pg - run_start;
+                plat::release_pages(run_start, len);
+                released += len;
+                run_start = 0;
+            }
+        }
+        if (run_start) {
+            const uint64_t len = hi - run_start;
+            plat::release_pages(run_start, len);
+            released += len;
+        }
+        static std::atomic<uint64_t> s_rel_total{0};
+        static std::atomic<uint32_t> s_rel_logs{0};
+        const uint64_t tot = released ? (s_rel_total.fetch_add(released, std::memory_order_relaxed) + released)
+                                      : s_rel_total.load(std::memory_order_relaxed);
+        if ((released > 0 || p.size >= (4ull << 20)) && s_rel_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+            log("nvn/mem: MADV_DONTNEED zero pages in pool %llx (%.1f / %.1f MB, flags %#x, total %.1f MB)",
+                (unsigned long long)guest, double(released) / (1024.0 * 1024.0),
+                double(p.size) / (1024.0 * 1024.0), p.flags, double(tot) / (1024.0 * 1024.0));
+        }
+    }
     if (g_trace)
         log("nvn: pool %llx: memory %llx size %llx flags %x gpu %llx", (unsigned long long)guest,
             (unsigned long long)p.memory, (unsigned long long)p.size, p.flags, (unsigned long long)p.gpu);
@@ -168,8 +221,29 @@ void MemoryPoolFinalize(CPU& c) {
     wait_submits_so_far(kWaitFinalize);  // a submit replayed on another thread may still read it
     worker_finish();                    // the replay thread may still read it
     gpu_wait(gpu_write_back_serial());  // NX_ASYNC_GPU: no compute result lands in freed memory
-    if (auto* p = get<MemoryPool>(c.x[0])) pool_unregister(p), command_memory_released(p->gpu, p->size);
+    uint64_t rel_mem = 0, rel_sz = 0;
+    uint32_t rel_flags = 0;
+    if (auto* p = get<MemoryPool>(c.x[0])) {
+        const bool is_gpu_pool = ((p->flags & 1u) != 0u) || ((p->flags & 0x60u) != 0u);
+        if (is_gpu_pool && p->memory && p->size >= (1ull << 20)) {
+            rel_mem = p->memory;
+            rel_sz = p->size;
+            rel_flags = p->flags;
+        }
+        pool_unregister(p), command_memory_released(p->gpu, p->size);
+    }
     destroy(c.x[0]);
+    if (release_gpu_pools_enabled() && rel_mem && rel_sz) {
+        plat::release_pages(rel_mem, rel_sz);
+        static std::atomic<uint64_t> s_fin_bytes{0};
+        static std::atomic<uint32_t> s_fin_cnt{0};
+        const uint64_t tot = s_fin_bytes.fetch_add(rel_sz, std::memory_order_relaxed) + rel_sz;
+        const uint32_t n = s_fin_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n % 32 == 0)) {
+            log("nvn/mem: MADV_DONTNEED finalized GPU pool #%u (%.1f MB, flags %#x, total %.1f MB)",
+                n, double(rel_sz) / (1024.0 * 1024.0), rel_flags, double(tot) / (1024.0 * 1024.0));
+        }
+    }
 }
 
 void MemoryPoolMap(CPU& c) {  // void* (const NVNmemoryPool*)
@@ -497,8 +571,10 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         }
         note_replaced(guest);
         if (auto o = objects().find(guest); o != objects().end())
-            if (auto* prev = dynamic_cast<Texture*>(o->second.get()); prev && prev->image && !prev->image->rendered)
-                prev->image->retired = true;
+            if (auto* prev = dynamic_cast<Texture*>(o->second.get()); prev) {
+                prev->retired.store(true, std::memory_order_release);
+                if (prev->image && (!prev->image->rendered || prev->image->texels)) prev->image->retired = true;
+            }
         keep_for_slots(guest);
         hand_image_to_snapshots(guest);
         pool_textures()[t.pool].insert(guest);
@@ -567,7 +643,8 @@ void expire_kept() {
         g_kept_order.pop_front();
         if (!t) continue;
         note_replaced(key);
-        if (t->image && !t->image->rendered) t->image->retired = true;
+        t->retired.store(true, std::memory_order_release);
+        if (t->image && (!t->image->rendered || t->image->texels)) t->image->retired = true;
         g_registered.erase(key);
         for (auto& [pool, set] : pool_textures()) set.erase(key);
         defer_object(std::move(o->second));
@@ -585,8 +662,10 @@ void TextureFinalize(CPU& c) {
         std::lock_guard lk(objects_lock());
         note_replaced(guest);  // a replay in flight keeps resolving it (#55)
         if (auto o = objects().find(guest); o != objects().end())
-            if (auto* prev = dynamic_cast<Texture*>(o->second.get()); prev && prev->image && !prev->image->rendered)
-                prev->image->retired = true;
+            if (auto* prev = dynamic_cast<Texture*>(o->second.get()); prev) {
+                prev->retired.store(true, std::memory_order_release);
+                if (prev->image && (!prev->image->rendered || prev->image->texels)) prev->image->retired = true;
+            }
         hand_image_to_snapshots(guest);
         uint64_t kept = keep_for_slots(guest);
         for (auto& [pool, set] : pool_textures()) set.erase(guest);

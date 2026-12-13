@@ -24,6 +24,7 @@
 
 #include <nx/runtime.h>
 
+#include "kernel.h"
 #include "platform.h"
 
 namespace nx::plat {
@@ -123,8 +124,10 @@ void start_memory_guard() {
                     double(f) / double(1ull << 30), smaps ? "Pss (smaps)" : "resident (statm)",
                     double(peak) / double(1ull << 30), gb, double(read_ns) / 12e6, double(read_max) / 1e6);
                 read_ns = read_max = 0;
-                log("memory: anon %llu MB, file %llu MB, swapped %llu MB (VmSwap) | system: MemAvailable %llu MB, SwapFree %llu MB",
+                log("memory: anon %llu MB (guest_heap %llu MB, vamm %llu MB), file %llu MB, swapped %llu MB (VmSwap) | system: MemAvailable %llu MB, SwapFree %llu MB",
                     (unsigned long long)(kb_field("/proc/self/status", "RssAnon:") >> 10),
+                    (unsigned long long)(nx::heap_size() >> 20),
+                    (unsigned long long)(nx::vamm_size() >> 20),
                     (unsigned long long)(kb_field("/proc/self/status", "RssFile:") >> 10),
                     (unsigned long long)(kb_field("/proc/self/status", "VmSwap:") >> 10),
                     (unsigned long long)(kb_field("/proc/meminfo", "MemAvailable:") >> 10),

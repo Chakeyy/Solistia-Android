@@ -128,11 +128,13 @@ void perf_hint_frame(int64_t ns) {
     const Api& a = api();
     if (!a.ok || ns <= 0) return;
     std::lock_guard lk(g_lock);
-    const char* cap = std::getenv("NX_FPS_CAP");
-    const int fps_cap = cap ? std::atoi(cap) : 0;
-    const int64_t target = (fps_cap >= 15 && fps_cap < 60)
-                               ? std::min<int64_t>(28'000'000LL, 900'000'000LL / fps_cap)
-                               : 16'666'667LL;
+    // Keep a 16.67 ms ADPF target even when NX_FPS_CAP=30 (override via NX_ADPF_TARGET_MS):
+    // reporting 3-4 ms CPU work against a 28 ms target causes MediaTek DVFS to aggressively
+    // downclock the A76 big cores + Mali-G57 when touch-boost expires (20 fps idle drops).
+    static const int64_t target = []() -> int64_t {
+        if (const char* e = std::getenv("NX_ADPF_TARGET_MS")) return int64_t(std::max(8, std::atoi(e))) * 1'000'000LL;
+        return 16'666'667LL;
+    }();
     if (g_dirty && !g_tids.empty()) {  // a new thread made part of the frame: a session with all of them
         if (g_session) a.close(g_session);
         g_session = a.create(a.get_manager(), g_tids.data(), g_tids.size(), target);
